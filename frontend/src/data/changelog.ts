@@ -11,6 +11,17 @@ export interface VersionEntry {
 
 export const changelog: VersionEntry[] = [
   {
+    version: '1.16.1',
+    date: '2026-12-09',
+    entries: [
+      { type: 'improvement', titleKey: 'whatsNew.entries.securityLibrariesAndChatChecks' },
+      { type: 'fix', titleKey: 'whatsNew.entries.noSignOutOnServerError' },
+      { type: 'improvement', titleKey: 'whatsNew.entries.passwordChangeClosesChat' },
+      { type: 'fix', titleKey: 'whatsNew.entries.restoreWarnsNoteOpenElsewhere' },
+      { type: 'improvement', titleKey: 'whatsNew.entries.chatMessageLimit' },
+    ],
+  },
+  {
     version: '1.16.0',
     date: '2026-11-26',
     entries: [
