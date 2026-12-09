@@ -3331,3 +3331,193 @@ describe('syncPush', () => {
     });
   });
 });
+
+// ===================================================================
+// First-note race: the pull adopts the server notebook
+// ===================================================================
+describe('syncPull notebook adoption (first-note race)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Vitest fake: rows of any entity
+  type Row = Record<string, any>;
+
+  /** Stateful in-memory stand-in for a Dexie table: only the calls syncPull/syncPush make. */
+  const fakeTable = (t: Row, rows: Row[]) => {
+    const query = (src: () => Row[]) => {
+      const preds: ((r: Row) => boolean)[] = [];
+      const q = {
+        and: (f: (r: Row) => boolean) => { preds.push(f); return q; },
+        filter: (f: (r: Row) => boolean) => { preds.push(f); return q; },
+        toArray: async () => src().filter(r => preds.every(p => p(r))).map(r => ({ ...r })),
+        count: async () => (await q.toArray()).length,
+      };
+      return q;
+    };
+    const find = (k: unknown) => rows.find(r => r.id === k);
+    t.where = vi.fn((field: string) => ({
+      equals: (v: unknown) => query(() => rows.filter(r => r[field] === v)),
+      notEqual: (v: unknown) => query(() => rows.filter(r => r[field] !== v)),
+    }));
+    t.filter = vi.fn((f: (r: Row) => boolean) => query(() => rows).filter(f));
+    t.orderBy = vi.fn((field: string) => query(() => [...rows].sort((a, b) => a[field] - b[field])));
+    t.toArray = vi.fn(async () => rows.map(r => ({ ...r })));
+    t.count = vi.fn(async () => rows.length);
+    t.get = vi.fn(async (k: unknown) => { const r = find(k); return r ? { ...r } : undefined; });
+    t.bulkGet = vi.fn(async (ks: unknown[]) => ks.map(k => { const r = find(k); return r ? { ...r } : undefined; }));
+    t.update = vi.fn(async (k: unknown, ch: Row) => { const r = find(k); if (!r) return 0; Object.assign(r, ch); return 1; });
+    t.delete = vi.fn(async (k: unknown) => { const i = rows.findIndex(r => r.id === k); if (i >= 0) rows.splice(i, 1); });
+    t.bulkDelete = vi.fn(async (ks: unknown[]) => { for (const k of ks) { const i = rows.findIndex(r => r.id === k); if (i >= 0) rows.splice(i, 1); } });
+    t.bulkPut = vi.fn(async (rs: Row[]) => { for (const r of rs) { const i = rows.findIndex(x => x.id === r.id); if (i >= 0) rows[i] = r; else rows.push(r); } });
+    return rows;
+  };
+
+  const ts = '2026-01-01T00:00:00.000Z';
+  const nb = (id: string, syncStatus?: string) => ({ id, name: 'First Notebook', userId: 'user-1', createdAt: ts, updatedAt: ts, ...(syncStatus ? { syncStatus } : {}) });
+  const qItem = (o: Row) => ({ userId: 'user-1', createdAt: 1000, ...o });
+
+  /** Local state of the bug: L + its NOTEBOOK CREATE, note N (+ NOTE CREATE), note M (+ NOTE UPDATE moving it to L). */
+  const setup = (opts: { local?: Row; notebookCreate?: Row; server?: Row[] } = {}) => {
+    const notebooks = fakeTable(mockDb.notebooks, [opts.local ?? nb('nb-local', 'created')]);
+    const notes = fakeTable(mockDb.notes, [
+      { id: 'note-n', title: '', content: '', notebookId: 'nb-local', userId: 'user-1', syncStatus: 'created', updatedAt: ts, createdAt: ts, tags: [], attachments: [], isTrashed: false },
+      { id: 'note-m', title: 'M', content: '', notebookId: 'nb-local', userId: 'user-1', syncStatus: 'updated', updatedAt: ts, createdAt: ts, tags: [], attachments: [], isTrashed: false },
+    ]);
+    const queue = fakeTable(mockDb.syncQueue, [
+      qItem({ id: 1, type: 'CREATE', entity: 'NOTEBOOK', entityId: 'nb-local', data: { id: 'nb-local', name: 'First Notebook' }, ...opts.notebookCreate }),
+      qItem({ id: 2, type: 'CREATE', entity: 'NOTE', entityId: 'note-n', data: { id: 'note-n', title: '', notebookId: 'nb-local' }, createdAt: 2000 }),
+      qItem({ id: 3, type: 'UPDATE', entity: 'NOTE', entityId: 'note-m', data: { notebookId: 'nb-local' }, createdAt: 3000 }),
+    ]);
+    const server = opts.server ?? [nb('nb-server')];
+    mockApi.get.mockImplementation((url: string) => Promise.resolve({ data: url === '/notebooks' ? server : [] }));
+    return { notebooks, notes, queue };
+  };
+
+  const noteN = (notes: Row[]) => notes.find(n => n.id === 'note-n');
+  const qData = (queue: Row[], id: number) => queue.find(i => i.id === id)?.data;
+
+  it.each([
+    ['a pending NOTEBOOK CREATE', undefined],
+    ['a failed NOTEBOOK CREATE (healing existing users)', { status: 'failed', lastError: 'validation' }],
+  ])('adopts the server notebook with %s', async (_label, notebookCreate) => {
+    const { notebooks, notes, queue } = setup({ notebookCreate });
+
+    await syncPull();
+
+    expect(notebooks.map(n => n.id)).toEqual(['nb-server']);
+    expect(notebooks[0].syncStatus).toBe('synced');
+    expect(noteN(notes)?.notebookId).toBe('nb-server');
+    expect(noteN(notes)?.syncStatus).toBe('created');
+    expect(notes.find(n => n.id === 'note-m')?.notebookId).toBe('nb-server');
+    expect(qData(queue, 2)).toEqual({ id: 'note-n', title: '', notebookId: 'nb-server' });
+    expect(qData(queue, 3)).toEqual({ notebookId: 'nb-server' });
+    expect(queue.some(i => i.entity === 'NOTEBOOK')).toBe(false);
+    expect(queue.find(i => i.id === 2)).toBeDefined();
+  });
+
+  it('moves a queued NOTEBOOK UPDATE of the local notebook to the server one', async () => {
+    const { queue } = setup();
+    queue.push(qItem({ id: 4, type: 'UPDATE', entity: 'NOTEBOOK', entityId: 'nb-local', data: { name: 'First Notebook' }, createdAt: 4000 }));
+
+    await syncPull();
+
+    expect(queue.find(i => i.id === 4)?.entityId).toBe('nb-server');
+    expect(queue.find(i => i.id === 1)).toBeUndefined();
+  });
+
+  it.each([
+    ['the name differs', { server: [{ ...nb('nb-server'), name: 'Primo Taccuino' }] }],
+    ['the local notebook is already synced', { local: nb('nb-local', 'synced') }],
+    ['the server lists the local id', { server: [nb('nb-local')] }],
+  ])('does not adopt when %s', async (_label, opts) => {
+    const { notes, queue } = setup(opts);
+
+    await syncPull();
+
+    expect(noteN(notes)?.notebookId).toBe('nb-local');
+    expect(qData(queue, 2)?.notebookId).toBe('nb-local');
+    expect(qData(queue, 3)?.notebookId).toBe('nb-local');
+    expect(queue.find(i => i.id === 1)).toBeDefined();
+  });
+
+  it('keeps db.notes out of the notebooks transaction scope when nothing is adopted', async () => {
+    setup({ server: [{ ...nb('nb-server'), name: 'Primo Taccuino' }] });
+
+    await syncPull();
+
+    const notebookTxs = mockDb.transaction.mock.calls.filter(args => args.includes(mockDb.notebooks));
+    expect(notebookTxs).toHaveLength(1);
+    expect(notebookTxs[0]).not.toContain(mockDb.notes);
+  });
+
+  it('runs exactly two notebooks transactions on adoption: picking without db.notes, then repointing with it', async () => {
+    setup();
+
+    await syncPull();
+
+    const notebookTxs = mockDb.transaction.mock.calls.filter(args => args.includes(mockDb.notebooks));
+    expect(notebookTxs).toHaveLength(2);
+    expect(notebookTxs[0]).not.toContain(mockDb.notes);
+    expect(notebookTxs[1]).toEqual(expect.arrayContaining([mockDb.notebooks, mockDb.notes, mockDb.syncQueue]));
+  });
+
+  /** Runs `hook` right before the adoption transaction (the one whose scope includes db.notes) executes. */
+  const beforeAdoptionTx = (hook: () => void) => {
+    let done = false;
+    mockDb.transaction.mockImplementation(async (...args: unknown[]) => {
+      // Once: the later notes pull transaction also has db.notes in scope.
+      if (!done && args.includes(mockDb.notebooks) && args.includes(mockDb.notes)) { done = true; hook(); }
+      const fn = args[args.length - 1];
+      if (typeof fn === 'function') return (fn as () => unknown)();
+    });
+  };
+
+  it.each([
+    ['the local notebook changed since the picking transaction', (nbs: Row[]) => { nbs.find(n => n.id === 'nb-local')!.syncStatus = 'updated'; }],
+    ['the server notebook was removed since the picking transaction', (nbs: Row[]) => { nbs.splice(nbs.findIndex(n => n.id === 'nb-server'), 1); }],
+  ])('re-check: skips the adoption when %s', async (_label, mutate) => {
+    const { notebooks, notes, queue } = setup();
+    beforeAdoptionTx(() => mutate(notebooks));
+
+    await syncPull();
+
+    expect(noteN(notes)?.notebookId).toBe('nb-local');
+    expect(qData(queue, 2)?.notebookId).toBe('nb-local');
+    expect(queue.find(i => i.id === 1)).toMatchObject({ entity: 'NOTEBOOK', type: 'CREATE', entityId: 'nb-local' });
+    expect(notebooks.some(n => n.id === 'nb-local')).toBe(true);
+  });
+
+  it('does not adopt a server notebook that has a pending local DELETE', async () => {
+    const { notebooks, notes, queue } = setup();
+    queue.push(qItem({ id: 4, type: 'DELETE', entity: 'NOTEBOOK', entityId: 'nb-server', data: {}, createdAt: 4000 }));
+
+    await syncPull();
+
+    expect(notebooks.some(n => n.id === 'nb-local')).toBe(true);
+    expect(noteN(notes)?.notebookId).toBe('nb-local');
+    expect(queue.find(i => i.id === 1)).toBeDefined();
+    expect(queue.find(i => i.id === 4)).toBeDefined();
+  });
+
+  it('does not adopt a server notebook that was renamed locally', async () => {
+    const { notebooks, notes, queue } = setup();
+    notebooks.push({ ...nb('nb-server', 'updated'), name: 'Archive' });
+    queue.push(qItem({ id: 4, type: 'UPDATE', entity: 'NOTEBOOK', entityId: 'nb-server', data: { name: 'Archive' }, createdAt: 4000 }));
+
+    await syncPull();
+
+    expect(notebooks.some(n => n.id === 'nb-local')).toBe(true);
+    expect(noteN(notes)?.notebookId).toBe('nb-local');
+    expect(queue.find(i => i.id === 1)).toBeDefined();
+    expect(queue.find(i => i.id === 4)).toMatchObject({ entityId: 'nb-server', data: { name: 'Archive' } });
+  });
+
+  it('after the pull the note CREATE is pushed to the server notebook, not blocked (L6)', async () => {
+    const { queue } = setup({ notebookCreate: { status: 'failed', lastError: 'validation' } });
+    mockApi.post.mockResolvedValue({ data: {} });
+
+    await syncPull();
+    await syncPush();
+
+    expect(mockApi.post).toHaveBeenCalledWith('/notes', expect.objectContaining({ title: '', notebookId: 'nb-server', id: 'note-n' }));
+    expect(mockApi.post).not.toHaveBeenCalledWith('/notebooks', expect.anything());
+    expect(queue.find(i => i.id === 2)).toBeUndefined();
+  });
+});

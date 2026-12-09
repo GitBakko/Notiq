@@ -1,4 +1,4 @@
-import { Page, expect, request as pwRequest } from '@playwright/test';
+import { APIRequestContext, Page, expect, request as pwRequest } from '@playwright/test';
 import { v4 as uuidv4 } from 'uuid';
 import { readFileSync } from 'fs';
 import { dirname, resolve } from 'path';
@@ -188,4 +188,14 @@ export async function createTaskList(page: Page, title: string): Promise<void> {
  */
 export async function waitForSave(page: Page): Promise<void> {
   await page.waitForTimeout(3000);
+}
+
+/**
+ * Wait until the note has reached the server (GET /api/notes/<id> -> 200). A UI-created note is local-first:
+ * a PUT sent before the CREATE lands would 404, so tests that call the API right after createNote must wait.
+ */
+export async function waitForNoteOnServer(api: APIRequestContext, id: string): Promise<void> {
+  await expect
+    .poll(async () => (await api.get(`/api/notes/${id}`)).status(), { timeout: 45000, intervals: [500, 1000, 2000] })
+    .toBe(200);
 }

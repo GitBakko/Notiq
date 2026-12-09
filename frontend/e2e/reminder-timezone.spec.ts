@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { createNote, registerAndLogin } from './helpers';
+import { createNote, registerAndLogin, waitForNoteOnServer } from './helpers';
 import { apiFor, createSecureNoteUi, lockUi, noteIdOf, setupVaultUi, unlockUi } from './vault-helpers';
 
 test.use({ timezoneId: 'Europe/Rome' });
@@ -15,11 +15,15 @@ async function fillAndExpectUtc(page: import('@playwright/test').Page, id: strin
 
 test('nota normale: il promemoria resta alla stessa ora locale dopo il reload', async ({ page }) => {
   await registerAndLogin(page, { name: 'Reminder Local Time' });
+  const api = await apiFor(page);
   await createNote(page, 'Reminder TZ', 'Body');
   const id = noteIdOf(page);
+  // the PUT of the reminder 404s until the note CREATE has reached the server
+  await waitForNoteOnServer(api, id);
   await fillAndExpectUtc(page, id, '2026-12-01T15:55', '2026-12-01T14:55:00.000Z');
   await page.reload();
   await expect(reminderInput(page)).toHaveValue('2026-12-01T15:55');
+  await api.dispose();
 });
 
 test('nota vault: il promemoria resta alla stessa ora locale dopo lock e unlock', async ({ page }) => {
@@ -40,7 +44,8 @@ test('un promemoria già salvato in UTC è mostrato in ora locale senza una nuov
   const api = await apiFor(page);
   await createNote(page, 'Reminder Existing', 'Body');
   const id = noteIdOf(page);
-  await api.put(`/api/notes/${id}`, { data: { reminderDate: '2026-10-23T13:55:00.000Z' } });
+  await waitForNoteOnServer(api, id);
+  expect((await api.put(`/api/notes/${id}`, { data: { reminderDate: '2026-10-23T13:55:00.000Z' } })).status()).toBe(200);
   const puts: string[] = [];
   page.on('request', (r) => { if (r.method() === 'PUT' && r.url().endsWith(`/api/notes/${id}`)) puts.push(r.url()); });
   await page.reload();

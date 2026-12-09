@@ -42,6 +42,7 @@ export const syncPull = async () => {
     try {
       // Pull Notebooks
       const notebooksRes = await api.get<Notebook[]>('/notebooks');
+      const adoptions: { localId: string; serverId: string }[] = [];
       await db.transaction('rw', db.notebooks, db.syncQueue, async () => {
         const dirtyNotebooks = await db.notebooks.where('syncStatus').notEqual('synced').toArray();
         const dirtyIds = new Set(dirtyNotebooks.map(n => n.id));
@@ -67,9 +68,43 @@ export const syncPull = async () => {
           .filter(n => !serverIds.has(n.id) && !pendingDeleteIds.has(n.id))
           .map(n => n.id);
 
+        // Only pick the adoptions here: db.notes stays out of this every-pull scope (it shifted page timings in E2E).
+        for (const l of dirtyNotebooks) {
+          if (l.syncStatus !== 'created' || l.userId !== currentUserId || serverIds.has(l.id)) continue;
+          // notebooksToPut skips notebooks renamed or deleted locally: adopting one of those would misfile the notes.
+          const s = notebooksToPut.find(n => n.name === l.name && n.userId === currentUserId);
+          if (s) adoptions.push({ localId: l.id, serverId: s.id });
+        }
+
         await db.notebooks.bulkDelete(toDeleteIds);
         await db.notebooks.bulkPut(notebooksToPut);
       });
+      // Adopt the server notebook: one created locally before the first pull ("First Notebook") has the name the
+      // server seeded at registration, so its POST would 409 and hold its notes forever (L6). Repoint notes and queue.
+      if (adoptions.length > 0) {
+        await db.transaction('rw', db.notebooks, db.notes, db.syncQueue, async () => {
+          for (const { localId, serverId } of adoptions) {
+            const l = await db.notebooks.get(localId);
+            const s = await db.notebooks.get(serverId);
+            // Re-check: either notebook may have been renamed or deleted locally since the first transaction.
+            if (l?.syncStatus !== 'created' || s?.syncStatus !== 'synced') continue;
+            for (const n of await db.notes.where('notebookId').equals(localId).toArray()) {
+              await db.notes.update(n.id, { notebookId: serverId });
+            }
+            for (const q of await db.syncQueue.toArray()) {
+              if (q.id == null) continue;
+              if (q.entity === 'NOTE' && q.data?.notebookId === localId) {
+                await db.syncQueue.update(q.id, { data: { ...q.data, notebookId: serverId } });
+              } else if (q.entity === 'NOTEBOOK' && q.entityId === localId) {
+                // Only a rename carries over; the CREATE (and any DELETE) of a notebook the server never had is dropped.
+                if (q.type === 'UPDATE') await db.syncQueue.update(q.id, { entityId: serverId });
+                else await db.syncQueue.delete(q.id);
+              }
+            }
+            await db.notebooks.delete(localId);
+          }
+        });
+      }
     } catch (e) {
       // Each of the first three sections gets its own try, like the ones below:
       // a failing endpoint must not skip the rest of the pull — in particular the
