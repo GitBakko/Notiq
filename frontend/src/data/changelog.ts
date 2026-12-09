@@ -11,6 +11,14 @@ export interface VersionEntry {
 
 export const changelog: VersionEntry[] = [
   {
+    version: '1.16.4',
+    date: '2026-12-09',
+    entries: [
+      { type: 'fix', titleKey: 'whatsNew.entries.newItemsStayDuringSync' },
+      { type: 'improvement', titleKey: 'whatsNew.entries.firstNoteSyncsSooner' },
+    ],
+  },
+  {
     version: '1.16.3',
     date: '2026-12-09',
     entries: [

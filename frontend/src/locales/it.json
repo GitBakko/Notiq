@@ -1235,6 +1235,8 @@
       "chatMessageLimit": "I messaggi della chat hanno un limite di 5000 caratteri.",
       "vaultNoTooManyRequests": "Aprire il vault più volte di seguito non dà più l'errore di troppe richieste.",
       "firstNoteSyncs": "Una nota creata subito dopo il primo accesso, prima che i taccuini finissero di caricarsi, ora arriva al server invece di restare solo su questo dispositivo.",
+      "newItemsStayDuringSync": "Note, taccuini, tag, liste e board appena creati non spariscono più per un po' durante la sincronizzazione, anche con più schede aperte o quando sei offline.",
+      "firstNoteSyncsSooner": "Dopo il primo accesso, la prima nota ora arriva al server in pochi secondi.",
       "vaultNewRecoveryKey": "Vault: nuova chiave di recupero. Al prossimo sblocco del vault ti verrà chiesto di generare un nuovo Kit di recupero.",
       "vaultRecoveryAdminNotify": "Gli amministratori ricevono un'email e una notifica nell'app quando qualcuno chiede il recupero del vault.",
       "vaultKitSheetNoDeadEnd": "La schermata del Kit di recupero non blocca più il vault dopo un errore di rete.",

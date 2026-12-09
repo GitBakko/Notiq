@@ -1649,6 +1649,8 @@
       "chatMessageLimit": "Chat messages are limited to 5000 characters.",
       "vaultNoTooManyRequests": "Opening the vault several times in a row no longer triggers the too-many-requests error.",
       "firstNoteSyncs": "A note created right after your first sign-in, before the notebooks finished loading, now reaches the server instead of staying only on this device.",
+      "newItemsStayDuringSync": "Notes, notebooks, tags, lists and boards you have just created no longer disappear for a while during a sync, even with several tabs open or while offline.",
+      "firstNoteSyncsSooner": "After your first sign-in, your first note now reaches the server within seconds.",
       "vaultNewRecoveryKey": "Vault: new recovery key. The next time you unlock the vault you will be asked to generate a new Recovery Kit.",
       "vaultRecoveryAdminNotify": "Administrators are notified by email and in the app when someone requests a vault recovery.",
       "vaultKitSheetNoDeadEnd": "The Recovery Kit screen no longer blocks the vault after a network error.",
