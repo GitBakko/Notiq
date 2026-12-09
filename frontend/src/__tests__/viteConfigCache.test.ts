@@ -19,14 +19,23 @@ describe('vite.config runtimeCaching[0].urlPattern', () => {
     // stessa serializzazione di workbox generateSW: la funzione deve essere autosufficiente
     const rebuilt = new Function('return ' + fn.toString())() as typeof fn;
     const match = (p: string) => rebuilt({ url: new URL('https://notiq.test' + p) });
-    expect(match('/api/notes')).toBe(true);
+    // i GET di lista di syncPull non devono mai entrare in api-cache (un 200 vecchio offline farebbe cancellare righe 'synced')
+    for (const p of [
+      '/api/notes', '/api/notebooks', '/api/tags', '/api/tasklists', '/api/kanban/boards', '/api/kanban/boards/abc',
+      '/api/share/notes/accepted', '/api/share/tasklists/accepted', '/api/notes/', '/api/kanban/boards/',
+    ]) expect(match(p), p).toBe(false);
+    // sotto-rotte e altre GET restano in cache
+    expect(match('/api/kanban/boards/abc/chat')).toBe(true);
+    expect(match('/api/kanban/boards/abc/archived')).toBe(true);
+    expect(match('/api/tasklists/search')).toBe(true);
+    expect(match('/api/share/notes')).toBe(true);
     expect(match('/api/notes/abc')).toBe(false);
     expect(match('/api/notes/abc/versions')).toBe(false);
     expect(match('/api/vault/keyring')).toBe(false);
     expect(match('/api/admin/vault-recovery')).toBe(false);
     expect(match('/api/admin/vault-recovery/abc/release')).toBe(false);
     expect(match('/api/admin/users')).toBe(true);
-    expect(match('/api/notebooks')).toBe(true);
+    expect(match('/api/notifications')).toBe(true);
     expect(match('/uploads/x.png')).toBe(false);
   });
 });

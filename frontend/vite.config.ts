@@ -64,7 +64,8 @@ export default defineConfig({
         runtimeCaching: [{
           // INLINE e senza riferimenti esterni: generateSW lo serializza con toString() in sw.js.
           // Esclusi (vanno in rete senza handler): keyring/vault, tutto il sottoalbero /api/notes/ (contenuto e versioni in chiaro) e /api/admin/vault-recovery (richieste di recupero, ruolo e audit).
-          urlPattern: ({ url }) => url.pathname.startsWith('/api') && !url.pathname.startsWith('/api/vault/') && !url.pathname.startsWith('/api/notes/') && !url.pathname.startsWith('/api/admin/vault-recovery'),
+          // Esclusi anche i GET di lista di syncPull (/notes, /notebooks, /tags, /tasklists, /kanban/boards[/:id], /share/{notes,tasklists}/accepted): offline il SW risponderebbe con un 200 vecchio e il pull cancellerebbe le righe 'synced' create dopo.
+          urlPattern: ({ url }) => url.pathname.startsWith('/api') && !url.pathname.startsWith('/api/vault/') && !url.pathname.startsWith('/api/notes/') && !url.pathname.startsWith('/api/admin/vault-recovery') && !/^\/api\/(notes|notebooks|tags|tasklists|kanban\/boards(\/[^/]+)?|share\/(notes|tasklists)\/accepted)\/?$/.test(url.pathname),
           handler: 'NetworkFirst',
           options: {
             cacheName: 'api-cache',
