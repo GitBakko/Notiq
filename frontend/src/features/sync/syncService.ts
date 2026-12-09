@@ -680,6 +680,9 @@ function holdSharedNoteLock(id: string): Promise<{ status: 'held'; release: () =
 // refetched before a second quick move reached the server and the card jumped back.
 let inFlight: Promise<boolean> | null = null;
 let syncPushScheduled = false;
+let notebookCreateConflict = false;
+/** One-shot: true once after a NOTEBOOK CREATE got 409 and was marked failed, so the caller can pull now and let syncPull adopt the server notebook. */
+export function takeNotebookCreateConflict(): boolean { const v = notebookCreateConflict; notebookCreateConflict = false; return v; }
 
 /**
  * A NOTE UPDATE or CREATE that moves the note or sets its tags references a notebook/tags
@@ -1413,6 +1416,7 @@ const pushQueueOnce = async (): Promise<boolean> => {
         // the backend's 500-char cap). Mark it 'failed' immediately so
         // SyncStatusIndicator surfaces it instead of looping silently.
         console.error('Sync Push: validation rejected by server, marking failed:', item.entity, item.entityId, error);
+        if (status === 409 && item.entity === 'NOTEBOOK') notebookCreateConflict = true;
         // Vault v3 (5.7.6, whatever the local keyring cache says: 5.0): a NOTE 422 `errors.vault.<x>` is kept as
         // 'vault:<x>' for vaultReconcile, and holds the later items of the note in this same run.
         const vaultKey = status === 422 && item.entity === 'NOTE' ? vaultErrorOf(error) : undefined;

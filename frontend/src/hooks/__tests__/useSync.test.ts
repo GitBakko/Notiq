@@ -9,10 +9,11 @@ import { renderHook, waitFor } from '@testing-library/react';
 // AND actually pushed something — never on an empty/offline/no-op tick.
 // ---------------------------------------------------------------------------
 
-const { mockQueryClient, mockSyncPush, mockSyncPull } = vi.hoisted(() => ({
+const { mockQueryClient, mockSyncPush, mockSyncPull, mockTakeConflict } = vi.hoisted(() => ({
   mockQueryClient: { invalidateQueries: vi.fn() },
   mockSyncPush: vi.fn(),
   mockSyncPull: vi.fn(),
+  mockTakeConflict: vi.fn(),
 }));
 
 vi.mock('@tanstack/react-query', () => ({ useQueryClient: () => mockQueryClient }));
@@ -22,6 +23,7 @@ vi.mock('../../store/authStore', () => ({ useAuthStore: () => ({ token: 'test-to
 vi.mock('../../features/sync/syncService', () => ({
   syncPush: mockSyncPush,
   syncPull: mockSyncPull,
+  takeNotebookCreateConflict: mockTakeConflict,
 }));
 
 import { useSync } from '../useSync';
@@ -29,6 +31,8 @@ import { useSync } from '../useSync';
 beforeEach(() => {
   vi.clearAllMocks();
   mockSyncPull.mockResolvedValue(undefined);
+  mockTakeConflict.mockReset();
+  mockTakeConflict.mockReturnValue(false);
 });
 
 describe('useSync — post-push kanban invalidation', () => {
@@ -53,6 +57,84 @@ describe('useSync — post-push kanban invalidation', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(mockQueryClient.invalidateQueries).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// First-note race: a NOTEBOOK CREATE 409 is fixed by the adoption inside syncPull.
+// pushAndInvalidate must pull right away and push again, not wait for the 30 s tick.
+// The mount runs two pushAndInvalidate (count effect + periodic effect) and one
+// periodic pull, so counts below are that baseline (1 pull, 2 pushes) plus the extras.
+// ---------------------------------------------------------------------------
+describe('useSync — immediate pull after a notebook create conflict', () => {
+  const order = (fn: typeof mockSyncPush) => fn.mock.invocationCallOrder;
+
+  beforeEach(() => {
+    mockSyncPush.mockResolvedValue(false);
+  });
+
+  it('pulls then pushes again when the conflict flag is set', async () => {
+    mockTakeConflict.mockReturnValue(true); // both mount-time pushAndInvalidate calls see it
+
+    renderHook(() => useSync());
+
+    await waitFor(() => expect(mockSyncPull).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(mockSyncPush).toHaveBeenCalledTimes(4));
+    expect(Math.max(...order(mockSyncPull))).toBeLessThan(Math.max(...order(mockSyncPush)));
+  });
+
+  it('does not pull again when the flag is not set', async () => {
+    renderHook(() => useSync());
+
+    await waitFor(() => expect(mockSyncPush).toHaveBeenCalledTimes(2));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(mockSyncPull).toHaveBeenCalledTimes(1);
+    expect(mockSyncPush).toHaveBeenCalledTimes(2);
+  });
+
+  it('flag true then false -> exactly one extra pull', async () => {
+    mockTakeConflict.mockReturnValueOnce(true).mockReturnValue(false);
+
+    renderHook(() => useSync());
+
+    await waitFor(() => expect(mockSyncPush).toHaveBeenCalledTimes(3));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(mockSyncPull).toHaveBeenCalledTimes(2);
+    expect(mockSyncPush).toHaveBeenCalledTimes(3);
+  });
+
+  it('waits for the in-flight mount pull before the conflict pull', async () => {
+    let resolveMount!: () => void;
+    mockSyncPull.mockReturnValueOnce(new Promise<undefined>((resolve) => { resolveMount = () => resolve(undefined); }));
+    mockTakeConflict.mockReturnValueOnce(true).mockReturnValue(false);
+
+    renderHook(() => useSync());
+
+    await waitFor(() => expect(mockTakeConflict).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mockSyncPull).toHaveBeenCalledTimes(1); // only the pending mount pull
+
+    resolveMount();
+    await waitFor(() => expect(mockSyncPull).toHaveBeenCalledTimes(2));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mockSyncPull).toHaveBeenCalledTimes(2);
+  });
+
+  it('invalidates the kanban queries when only the second push pushed something', async () => {
+    let resolveMount!: () => void;
+    mockSyncPull.mockReturnValueOnce(new Promise<undefined>((resolve) => { resolveMount = () => resolve(undefined); }));
+    mockTakeConflict.mockReturnValueOnce(true).mockReturnValue(false);
+    // Only a push issued after the conflict pull (2nd syncPull call) reports work; the mount/periodic pushes run before it.
+    mockSyncPush.mockImplementation(async () => mockSyncPull.mock.calls.length >= 2);
+
+    renderHook(() => useSync());
+    await waitFor(() => expect(mockTakeConflict).toHaveBeenCalled());
+    expect(mockQueryClient.invalidateQueries).not.toHaveBeenCalled();
+    resolveMount();
+
+    await waitFor(() => expect(mockQueryClient.invalidateQueries).toHaveBeenCalledWith({ queryKey: ['kanban-boards'] }));
   });
 });
 

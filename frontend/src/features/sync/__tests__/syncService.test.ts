@@ -96,7 +96,7 @@ vi.mock('i18next', () => ({ default: { t: (k: string) => k } }));
 // Import the module under test (AFTER mocks are registered)
 // ---------------------------------------------------------------------------
 
-import { syncPull, syncPush, retryFailedSyncItems } from '../syncService';
+import { syncPull, syncPush, retryFailedSyncItems, takeNotebookCreateConflict } from '../syncService';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -3224,6 +3224,54 @@ describe('syncPush', () => {
           expect(mockApi.post).toHaveBeenCalledWith(url, expect.anything());
           expect(mockDb.syncQueue.update).toHaveBeenCalledWith(id, { status: 'failed', lastError: 'validation' });
         });
+
+      // The caller (useSync) pulls right away so syncPull adopts the server notebook, instead of waiting for the 30 s tick.
+      describe('takeNotebookCreateConflict', () => {
+        const create = (entity: 'NOTEBOOK' | 'TAG', id: number, extra: Record<string, unknown> = {}) => ({
+          id, type: 'CREATE' as const, entity, entityId: `tncc-${id}`,
+          userId: 'user-1', data: { id: `tncc-${id}`, name: 'N' }, createdAt: Date.now() + id, ...extra,
+        });
+
+        beforeEach(() => { takeNotebookCreateConflict(); });
+
+        it('NOTEBOOK CREATE 409 -> true once, then false', async () => {
+          mockDb.syncQueue.toArray.mockResolvedValue([create('NOTEBOOK', 1301)]);
+          mockApi.post.mockRejectedValue(serverErr(409));
+
+          await syncPush();
+
+          expect(takeNotebookCreateConflict()).toBe(true);
+          expect(takeNotebookCreateConflict()).toBe(false);
+        });
+
+        it('TAG CREATE 409 -> false', async () => {
+          mockDb.syncQueue.toArray.mockResolvedValue([create('TAG', 1302)]);
+          mockApi.post.mockRejectedValue(serverErr(409));
+
+          await syncPush();
+
+          expect(takeNotebookCreateConflict()).toBe(false);
+        });
+
+        it('NOTEBOOK CREATE 400 -> false', async () => {
+          mockDb.syncQueue.toArray.mockResolvedValue([create('NOTEBOOK', 1303)]);
+          mockApi.post.mockRejectedValue(serverErr(400));
+
+          await syncPush();
+
+          expect(takeNotebookCreateConflict()).toBe(false);
+        });
+
+        it('a NOTEBOOK CREATE already failed -> no POST, false', async () => {
+          mockDb.syncQueue.toArray.mockResolvedValue([create('NOTEBOOK', 1304, { status: 'failed' as const })]);
+          mockApi.post.mockRejectedValue(serverErr(409));
+
+          await syncPush();
+
+          expect(mockApi.post).not.toHaveBeenCalled();
+          expect(takeNotebookCreateConflict()).toBe(false);
+        });
+      });
 
       it('R5: a NOTE CREATE takes the notebookId from the current Dexie row (note moved away from the failed notebook)', async () => {
         const nbCreate = {

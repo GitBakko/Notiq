@@ -1,8 +1,8 @@
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { useQueryClient } from '@tanstack/react-query';
 import { db } from '../lib/db';
-import { syncPush } from '../features/sync/syncService';
+import { syncPush, takeNotebookCreateConflict } from '../features/sync/syncService';
 import { pullAndInvalidateBoards } from '../features/sync/syncInvalidation';
 import { useAuthStore } from '../store/authStore';
 import { queryKeys } from '../lib/queryKeys';
@@ -23,6 +23,16 @@ export function useSync() {
   // Reactive Sync: Watch for pending items in the queue
   const pendingCount = useLiveQuery(() => db.syncQueue.count(), []);
 
+  // The pull in flight from this hook, so the post-409 pull can wait for it (syncPull has no single-flight).
+  const pullRef = useRef<Promise<unknown> | null>(null);
+  const trackedPull = useCallback(() => {
+    const p = pullAndInvalidateBoards(queryClient);
+    pullRef.current = p;
+    const clear = () => { if (pullRef.current === p) pullRef.current = null; };
+    p.then(clear, clear);
+    return p;
+  }, [queryClient]);
+
   /**
    * Task 5 (offline-first mutations): kanban mutations invalidate their board
    * query in the mutation's own onSuccess, which is a no-op while offline (the
@@ -35,12 +45,20 @@ export function useSync() {
    * regardless) never fires a pointless refetch.
    */
   const pushAndInvalidate = useCallback(async (): Promise<void> => {
-    const pushedSomething = await syncPush();
+    let pushedSomething = await syncPush();
+    // A notebook CREATE 409 is resolved by the adoption inside syncPull: pull now, or the held note waits for the 30 s tick.
+    if (takeNotebookCreateConflict()) {
+      // An older pull still in flight would commit a stale GET /api/notes snapshot and delete the note just synced.
+      await pullRef.current?.catch(() => {});
+      await trackedPull();
+      const pushedAgain = await syncPush();
+      pushedSomething = pushedSomething || pushedAgain;
+    }
     if (pushedSomething) {
       queryClient.invalidateQueries({ queryKey: queryKeys.kanban.boards });
       queryClient.invalidateQueries({ queryKey: [KANBAN_BOARD_PREFIX] });
     }
-  }, [queryClient]);
+  }, [trackedPull, queryClient]);
 
   // Trigger PUSH whenever there are pending items
   useEffect(() => {
@@ -80,7 +98,7 @@ export function useSync() {
         // pullAndInvalidateBoards (fix round 2) does the pull + the loop —
         // useImport needs the exact same two steps, so they now share it
         // instead of each hand-rolling the loop over syncPull's return value.
-        await pullAndInvalidateBoards(queryClient);
+        await trackedPull();
       } catch (error) {
         console.error('Periodic Pull failed:', error);
       }
@@ -104,5 +122,5 @@ export function useSync() {
     // queryClient is already transitively tracked via pushAndInvalidate (which
     // depends on it), listed explicitly too now that this effect also reads it
     // directly for the per-board invalidation above.
-  }, [token, pushAndInvalidate, queryClient]);
+  }, [token, pushAndInvalidate, trackedPull]);
 }
