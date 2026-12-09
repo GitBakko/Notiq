@@ -23,6 +23,9 @@ COPY --from=builder /app/prisma.config.js ./prisma.config.js
 
 RUN npx prisma generate
 
+# Listen on all interfaces inside the container (app default is loopback)
+ENV HOST=0.0.0.0
+
 # Expose port
 EXPOSE 3001
 

@@ -30,7 +30,7 @@
 .EXAMPLE
     .\deploy\Build-Package.ps1 -SkipBuild
 #>
-[CmdletBinding()]
+[CmdletBinding(PositionalBinding=$false)]
 param(
     [switch]$SkipBuild,
     [string]$RepoRoot,

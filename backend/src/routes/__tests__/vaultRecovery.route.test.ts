@@ -170,6 +170,16 @@ describe('POST /recovery', () => {
     expect(ua).toBe('UA-test');
   });
 
+  it('POST /recovery passes the normalised IP', async () => {
+    rs.createRecoveryRequest.mockResolvedValue({ id: UUID, fingerprint: 'ABCD1234' });
+    const res = await app.inject({
+      method: 'POST', url: '/api/vault/recovery', remoteAddress: '203.0.113.7:51234',
+      headers: { authorization: `Bearer ${authToken}` }, payload: { clientEphPub: b(97) },
+    });
+    expect(res.statusCode).toBe(201);
+    expect(rs.createRecoveryRequest.mock.calls[0][3]).toBe('203.0.113.7');
+  });
+
   it('reason facoltativo', async () => {
     rs.createRecoveryRequest.mockResolvedValue({ id: UUID, fingerprint: 'ABCD1234' });
     expect((await call('POST', '/recovery', { clientEphPub: b(97) })).statusCode).toBe(201);

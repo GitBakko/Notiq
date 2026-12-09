@@ -3,6 +3,7 @@ import prisma from '../../plugins/prisma';
 import { makeUser } from '../../__tests__/factories';
 import { updateUser, uploadAvatar, getUser, changePassword } from '../user.service';
 import { disconnectUserEverywhere } from '../../hocuspocus';
+import { disconnectUserChat } from '../../chatWebSocket';
 import { disconnectUserFromAllBoards } from '../kanbanSSE';
 import { BadRequestError, NotFoundError } from '../../utils/errors';
 
@@ -22,6 +23,8 @@ vi.mock('../kanbanSSE', () => ({
 vi.mock('../../hocuspocus', () => ({
   disconnectUserEverywhere: vi.fn(),
 }));
+
+vi.mock('../../chatWebSocket', () => ({ disconnectUserChat: vi.fn() }));
 
 vi.mock('fs', () => ({
   default: {
@@ -366,6 +369,17 @@ describe('changePassword', () => {
     await changePassword('user-1', 'oldPassword123', 'newPassword456');
 
     expect(disconnectUserEverywhere).toHaveBeenCalledWith('user-1');
+  });
+
+  it('changePassword closes chat sockets', async () => {
+    prismaMock.user.findUnique.mockResolvedValue(makeUser({ id: 'user-1', password: '$2b$10$oldhash' }));
+    (bcrypt.compare as any).mockResolvedValue(true);
+    (bcrypt.hash as any).mockResolvedValue('$2b$10$newhash');
+    prismaMock.user.update.mockResolvedValue({ id: 'user-1' });
+
+    await changePassword('user-1', 'oldPassword123', 'newPassword456');
+
+    expect(disconnectUserChat).toHaveBeenCalledWith('user-1');
   });
 
   it('kicks every live kanban event stream the user holds', async () => {

@@ -300,6 +300,32 @@ describe('POST /refresh rate limit is per user (I3)', () => {
   });
 });
 
+describe('POST /refresh rate-limit hook order', () => {
+  it('rate-limit hook runs after authenticate: tokenless calls all answer 401 (never 429); with a valid token 429 after max', async () => {
+    const { default: rateLimit } = await import('@fastify/rate-limit');
+    const rlApp = Fastify();
+    rlApp.register(jwtPlugin, { secret: 'test-secret' });
+    rlApp.register(rateLimit, { global: false });
+    rlApp.decorate('authenticate', async (request: any, reply: any) => {
+      try { await request.jwtVerify(); } catch { return reply.code(401).send({ message: 'Unauthorized' }); }
+    });
+    rlApp.register(authRoutes, { prefix: '/api/auth' });
+    await rlApp.ready();
+    try {
+      const { default: prisma } = await import('../../plugins/prisma');
+      (prisma as any).user.findUnique.mockImplementation(async ({ where }: any) => ({ id: where.id, email: 'a@a.it', role: 'USER', tokenVersion: 0 }));
+      const anon = () => rlApp.inject({ method: 'POST', url: '/api/auth/refresh', remoteAddress: '10.8.8.8' });
+      for (let i = 0; i < 40; i++) expect((await anon()).statusCode).toBe(401);
+      const tok = rlApp.jwt.sign({ id: 'user-H', email: 'a@a.it', role: 'USER', tokenVersion: 0 });
+      const call = () => rlApp.inject({ method: 'POST', url: '/api/auth/refresh', remoteAddress: '10.8.8.8', headers: { authorization: `Bearer ${tok}` } });
+      for (let i = 0; i < 30; i++) expect((await call()).statusCode).toBe(200);
+      expect((await call()).statusCode).toBe(429);
+    } finally {
+      await rlApp.close();
+    }
+  });
+});
+
 describe('JWT jti (H3)', () => {
   it('login and refresh sign a random jti, distinct on every token', async () => {
     // (refresh route also carries config.rateLimit 30/min, inert here: the rate-limit plugin is not registered)

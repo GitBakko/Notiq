@@ -1,8 +1,10 @@
 import prisma from '../plugins/prisma';
 import { NotFoundError, ForbiddenError, BadRequestError } from '../utils/errors';
 import logger from '../utils/logger';
+import { isBlocked, isBlockedWithAny } from './friendship.service';
 
 const EDIT_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+const MAX_CHAT_MESSAGE = 5000;
 
 const userSelect = {
   id: true,
@@ -35,7 +37,18 @@ async function assertParticipant(conversationId: string, userId: string) {
   return p;
 }
 
+async function assertNotBlockedInDirect(conversationId: string, userId: string): Promise<void> {
+  const conv = await prisma.conversation.findUnique({
+    where: { id: conversationId },
+    select: { type: true, participants: { select: { userId: true } } },
+  });
+  const other = conv?.type === 'DIRECT' ? conv.participants.find((x) => x.userId !== userId) : undefined;
+  if (other && (await isBlocked(userId, other.userId))) throw new ForbiddenError('errors.chat.blocked');
+}
+
 export async function getOrCreateDirectConversation(userId1: string, userId2: string) {
+  if (await isBlocked(userId1, userId2)) throw new ForbiddenError('errors.chat.blocked');
+
   // Find existing DIRECT conversation where BOTH users are participants
   const existing = await prisma.conversation.findFirst({
     where: {
@@ -87,6 +100,9 @@ export async function createGroupConversation(
   if (uniqueIds.length < 2) {
     throw new BadRequestError('errors.chat.groupNeedsParticipants');
   }
+
+  const others = uniqueIds.filter((id) => id !== creatorId);
+  if (await isBlockedWithAny(creatorId, others)) throw new ForbiddenError('errors.chat.blocked');
 
   const conversation = await prisma.conversation.create({
     data: {
@@ -205,7 +221,9 @@ export async function sendMessage(
   senderId: string,
   data: { content: string; replyToId?: string },
 ) {
+  if (data.content.length > MAX_CHAT_MESSAGE) throw new BadRequestError('errors.chat.messageTooLong');
   await assertParticipant(conversationId, senderId);
+  await assertNotBlockedInDirect(conversationId, senderId);
 
   if (data.replyToId) {
     const replyTarget = await prisma.directMessage.findUnique({
@@ -237,6 +255,7 @@ export async function sendMessage(
 }
 
 export async function editMessage(messageId: string, senderId: string, content: string) {
+  if (content.length > MAX_CHAT_MESSAGE) throw new BadRequestError('errors.chat.messageTooLong');
   const message = await prisma.directMessage.findUnique({
     where: { id: messageId },
   });
@@ -248,6 +267,8 @@ export async function editMessage(messageId: string, senderId: string, content: 
   if (Date.now() - message.createdAt.getTime() > EDIT_WINDOW_MS) {
     throw new BadRequestError('errors.chat.editWindowExpired');
   }
+
+  await assertNotBlockedInDirect(message.conversationId, senderId);
 
   const updated = await prisma.directMessage.update({
     where: { id: messageId },
@@ -353,6 +374,7 @@ export async function setReaction(messageId: string, userId: string, emoji: stri
 
   if (!message) throw new NotFoundError('errors.chat.messageNotFound');
   await assertParticipant(message.conversationId, userId);
+  await assertNotBlockedInDirect(message.conversationId, userId);
 
   // Upsert: one reaction per user per message, new emoji replaces old
   await prisma.messageReaction.upsert({
@@ -370,6 +392,14 @@ export async function setReaction(messageId: string, userId: string, emoji: stri
 }
 
 export async function removeReaction(messageId: string, userId: string) {
+  const message = await prisma.directMessage.findUnique({
+    where: { id: messageId },
+    select: { conversationId: true },
+  });
+
+  if (!message) throw new NotFoundError('errors.chat.messageNotFound');
+  await assertParticipant(message.conversationId, userId);
+
   await prisma.messageReaction.deleteMany({
     where: { messageId, userId },
   });

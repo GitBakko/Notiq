@@ -1018,7 +1018,8 @@
       "restored": "Version restored.",
       "restoreFailed": "Restore failed.",
       "confirmTitle": "Restore this version?",
-      "confirmMessage": "The current content is saved as a new version first, so this is reversible."
+      "confirmMessage": "The current content is saved as a new version first, so this is reversible.",
+      "restoredLiveStale": "Version restored, but the note is open on another device, which may not show it and may overwrite it. Close and reopen the note there."
     }
   },
   "editor": {
@@ -2197,7 +2198,14 @@
       "internalError": "Internal server error",
       "notFound": "Not found",
       "networkError": "Network error. Check your connection and try again.",
-      "unknownError": "Something went wrong. Please try again."
+      "unknownError": "Something went wrong. Please try again.",
+      "serviceUnavailable": "Service temporarily unavailable. Try again in a moment.",
+      "rateLimited": "Too many requests. Please try again later."
+    },
+    "chat": {
+      "blocked": "You can't send messages to this user.",
+      "notParticipant": "You are no longer part of this conversation.",
+      "messageTooLong": "Message too long (maximum 5000 characters)."
     },
     "notes": {
       "idConflict": "A note with this identifier already exists.",

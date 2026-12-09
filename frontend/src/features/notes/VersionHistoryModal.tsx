@@ -73,8 +73,9 @@ export default function VersionHistoryModal({ noteId, onClose, onRestored }: Ver
     if (!confirmId) return;
     setRestoring(true);
     try {
-      await restoreNoteVersion(noteId, confirmId);
-      toast.success(t('notes.versions.restored'));
+      const result = await restoreNoteVersion(noteId, confirmId);
+      if (result?.liveDocStale) toast.error(t('notes.versions.restoredLiveStale'));
+      else toast.success(t('notes.versions.restored'));
       setConfirmId(null);
       onRestored();
     } catch (err) {

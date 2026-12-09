@@ -6,6 +6,7 @@ import { Users, ArrowLeft } from 'lucide-react';
 import Modal from '../../../components/ui/Modal';
 import { Button } from '../../../components/ui/Button';
 import { getFriends, createGroupConversation, type ChatUser } from '../chatService';
+import { chatErrorKey } from '../../../utils/errorUtils';
 import { queryKeys } from '../../../lib/queryKeys';
 
 interface GroupChatModalProps {
@@ -70,8 +71,8 @@ export default function GroupChatModal({ isOpen, onClose, onCreated }: GroupChat
       toast.success(t('chat.groupCreated'));
       onCreated(conv.id);
       onClose();
-    } catch {
-      toast.error(t('common.error'));
+    } catch (e) {
+      toast.error(t(chatErrorKey(e)));
     } finally {
       setIsCreating(false);
     }

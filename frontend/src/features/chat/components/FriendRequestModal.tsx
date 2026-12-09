@@ -16,6 +16,7 @@ import {
   type ChatUser,
 } from '../chatService';
 import { queryKeys } from '../../../lib/queryKeys';
+import { chatErrorKey } from '../../../utils/errorUtils';
 
 interface FriendRequestModalProps {
   isOpen: boolean;
@@ -127,7 +128,7 @@ export default function FriendRequestModal({ isOpen, onClose, onStartChat }: Fri
       const conv = await getOrCreateDirectConversation(userId);
       onStartChat(conv.id);
       onClose();
-    });
+    }).catch((e: unknown) => toast.error(t(chatErrorKey(e))));
 
   const tabs: { key: Tab; label: string; count?: number }[] = [
     { key: 'friends', label: t('friends.title'), count: friends.length },

@@ -20,8 +20,8 @@ vi.mock('../../../components/ui/ConfirmDialog', () => ({
     isOpen ? <button data-testid="confirm" onClick={onConfirm} /> : null,
 }));
 
-async function triggerRestore() {
-  render(<VersionHistoryModal noteId="n1" onClose={vi.fn()} onRestored={vi.fn()} />);
+async function triggerRestore(onRestored: () => void = vi.fn()) {
+  render(<VersionHistoryModal noteId="n1" onClose={vi.fn()} onRestored={onRestored} />);
   const btn = await screen.findByText('notes.versions.restore');
   fireEvent.click(btn);
   fireEvent.click(await screen.findByTestId('confirm'));
@@ -29,6 +29,32 @@ async function triggerRestore() {
 
 describe('VersionHistoryModal restore errors', () => {
   beforeEach(() => vi.clearAllMocks());
+
+  it('liveDocStale -> error toast, no success toast, onRestored once', async () => {
+    restoreNoteVersion.mockResolvedValue({ ok: true, liveDocStale: true });
+    const onRestored = vi.fn();
+    await triggerRestore(onRestored);
+    await waitFor(() => expect(onRestored).toHaveBeenCalledTimes(1));
+    expect(toast.error).toHaveBeenCalledWith('notes.versions.restoredLiveStale');
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('plain ok -> success toast, no error toast, onRestored once', async () => {
+    restoreNoteVersion.mockResolvedValue({ ok: true });
+    const onRestored = vi.fn();
+    await triggerRestore(onRestored);
+    await waitFor(() => expect(onRestored).toHaveBeenCalledTimes(1));
+    expect(toast.success).toHaveBeenCalledWith('notes.versions.restored');
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('reject -> onRestored not called', async () => {
+    restoreNoteVersion.mockRejectedValue({ response: { status: 500, data: { message: 'x' } } });
+    const onRestored = vi.fn();
+    await triggerRestore(onRestored);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('notes.versions.restoreFailed'));
+    expect(onRestored).not.toHaveBeenCalled();
+  });
 
   it('422 restoreUnsupportedLive -> specific toast', async () => {
     restoreNoteVersion.mockRejectedValue({ response: { status: 422, data: { message: 'errors.notes.restoreUnsupportedLive' } } });

@@ -8,7 +8,7 @@ import fastifyMultipart from '@fastify/multipart';
 import rateLimit from '@fastify/rate-limit';
 
 import { metrics } from './utils/metrics';
-import { touchLastActive } from './utils/lastActive';
+import { authenticate } from './utils/authenticate';
 import authRoutes from './routes/auth';
 import notebookRoutes from './routes/notebooks';
 import noteRoutes from './routes/notes';
@@ -137,6 +137,8 @@ server.register(rateLimit, {
   timeWindow: '1 minute',
   keyGenerator: clientIpKey,
   allowList: ['127.0.0.1', '::1'], // localhost exempt (health checks, internal)
+  // i18n key instead of the plugin's English text; a route-level builder (vault) still wins.
+  errorResponseBuilder: (_req, context) => new AppError(context.statusCode, 'errors.common.rateLimited'),
 });
 
 import path from 'path';
@@ -174,25 +176,27 @@ server.register(fastifyMultipart, {
   }
 });
 
-server.decorate('authenticate', async (request: FastifyRequest, reply: FastifyReply) => {
-  try {
-    await request.jwtVerify();
-    // Verify tokenVersion is still valid
-    if (request.user.tokenVersion !== undefined) {
-      const user = await prisma.user.findUnique({
-        where: { id: request.user.id },
-        select: { tokenVersion: true }
-      });
-      if (!user || user.tokenVersion !== request.user.tokenVersion) {
-        return reply.code(401).send({ message: 'auth.errors.tokenInvalidated' });
-      }
-    }
-    // Only a request that passed every check counts as activity.
-    touchLastActive(request.user.id, request.log);
-  } catch (err) {
-    return reply.code(401).send({ message: 'auth.errors.unauthorized' });
-  }
-});
+// [BACKUP] 2026-12-09 — rispondeva 401 a qualsiasi errore, anche del DB (logout del client). Spostato in utils/authenticate.ts.
+// server.decorate('authenticate', async (request: FastifyRequest, reply: FastifyReply) => {
+//   try {
+//     await request.jwtVerify();
+//     // Verify tokenVersion is still valid
+//     if (request.user.tokenVersion !== undefined) {
+//       const user = await prisma.user.findUnique({
+//         where: { id: request.user.id },
+//         select: { tokenVersion: true }
+//       });
+//       if (!user || user.tokenVersion !== request.user.tokenVersion) {
+//         return reply.code(401).send({ message: 'auth.errors.tokenInvalidated' });
+//       }
+//     }
+//     // Only a request that passed every check counts as activity.
+//     touchLastActive(request.user.id, request.log);
+//   } catch (err) {
+//     return reply.code(401).send({ message: 'auth.errors.unauthorized' });
+//   }
+// });
+server.decorate('authenticate', authenticate);
 
 
 // [BACKUP] 2026-09-29 — D1: questo hook onRequest globale girava prima di fastify.authenticate, quindi request.user era sempre undefined e lastActiveAt non veniva mai scritto. Spostato dentro il decorator authenticate (utils/lastActive.ts).
@@ -316,7 +320,8 @@ import type { WebSocket } from 'ws';
 
 const start = async () => {
   try {
-    await server.listen({ port: 3001, host: '0.0.0.0' });
+    // Loopback by default (prod: IIS ARR on the same host); Docker sets HOST=0.0.0.0.
+    await server.listen({ port: 3001, host: process.env.HOST || '127.0.0.1' });
 
     const vaultPepper = pepperStatus();
     server.log.info({ vaultPepper: vaultPepper.status, pepperKeyId: vaultPepper.keyId }, 'vault secrets');
@@ -330,18 +335,40 @@ const start = async () => {
           hocuspocus.webSocketServer.emit('connection', ws, request);
         });
       } else if (request.url === '/chat-ws' || request.url?.startsWith('/chat-ws?')) {
-        const userId = authenticateFromUrl(request.url);
-        if (!userId) {
-          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-          socket.destroy();
-          return;
-        }
-        chatWss.handleUpgrade(request, socket, head, (ws) => {
-          // Attach userId before emitting connection
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          (ws as any).__userId = userId;
-          chatWss.emit('connection', ws);
-        });
+        // [BACKUP] 2026-12-09 — auth sincrona senza controllo di tokenVersion: un token revocato apriva la chat.
+        // const userId = authenticateFromUrl(request.url);
+        // if (!userId) {
+        //   socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        //   socket.destroy();
+        //   return;
+        // }
+        // chatWss.handleUpgrade(request, socket, head, (ws) => {
+        //   // Attach userId before emitting connection
+        //   // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        //   (ws as any).__userId = userId;
+        //   chatWss.emit('connection', ws);
+        // });
+        // Auth is async now (tokenVersion lookup). Until ws owns the socket, a client reset must not be an unhandled 'error'.
+        const onSocketError = () => socket.destroy();
+        socket.on('error', onSocketError);
+        const refuse = (status: string) => { if (!socket.destroyed) { socket.write(`HTTP/1.1 ${status}\r\n\r\n`); socket.destroy(); } };
+        authenticateFromUrl(request.url).then((userId) => {
+          if (socket.destroyed) return; // client left during the lookup
+          if (!userId) return refuse('401 Unauthorized');
+          socket.off('error', onSocketError); // ws attaches its own handler
+          chatWss.handleUpgrade(request, socket, head, (ws) => {
+            // Attach userId before emitting connection
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            (ws as any).__userId = userId;
+            chatWss.emit('connection', ws);
+          });
+        }, (err) => {
+          // DB failure is not an auth failure: 503, the client retries with backoff.
+          server.log.error({ err }, 'chat-ws auth lookup failed');
+          refuse('503 Service Unavailable');
+        }).catch((err) => { server.log.error({ err }, 'chat-ws upgrade failed'); socket.destroy(); });
+      } else {
+        socket.destroy(); // no WebSocket endpoint on this path
       }
     });
 

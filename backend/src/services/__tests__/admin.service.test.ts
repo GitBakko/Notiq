@@ -9,10 +9,13 @@ import {
   deleteUser,
 } from '../admin.service';
 import { disconnectUserEverywhere } from '../../hocuspocus';
+import { disconnectUserChat } from '../../chatWebSocket';
 
 vi.mock('../../hocuspocus', () => ({
   disconnectUserEverywhere: vi.fn(),
 }));
+
+vi.mock('../../chatWebSocket', () => ({ disconnectUserChat: vi.fn() }));
 
 const prismaMock = prisma as any;
 
@@ -574,6 +577,16 @@ describe('deleteUser', () => {
     // once, at connect, and nothing re-checks it. The SSE side needs no call here: its
     // heartbeat re-check sees the cascaded board/share row disappear on its own.
     expect(disconnectUserEverywhere).toHaveBeenCalledWith('user-gone');
+  });
+
+  it('deleteUser closes chat sockets', async () => {
+    prismaMock.$transaction.mockImplementation(async (fn: any) => fn(prismaMock));
+    prismaMock.pendingGroupInvite = { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) };
+    prismaMock.user.delete.mockResolvedValue({ id: 'user-gone' });
+
+    await deleteUser('user-gone');
+
+    expect(disconnectUserChat).toHaveBeenCalledWith('user-gone');
   });
 
   it('kicks only after the transaction commits', async () => {

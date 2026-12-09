@@ -1,6 +1,7 @@
 
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { clientIpKey } from '../utils/clientIpKey';
 import * as inviteService from '../services/invite.service';
 
 const sendInviteEmailSchema = z.object({
@@ -73,7 +74,7 @@ export async function publicInviteRoutes(fastify: FastifyInstance) {
     }
 
     try {
-      await inviteService.createInvitationRequest(email, request.ip);
+      await inviteService.createInvitationRequest(email, clientIpKey(request) || undefined);
       return { success: true };
     } catch (_error: unknown) {
       // KEEP: Returns success on error to avoid leaking whether the email exists

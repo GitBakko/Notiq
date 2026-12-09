@@ -38,7 +38,7 @@
 .EXAMPLE
     .\Deploy-Server.ps1 -PackageDir C:\temp\notiq-v1.10.2-20260617_120000
 #>
-[CmdletBinding()]
+[CmdletBinding(PositionalBinding=$false)]
 param(
     [string]$PackageDir = $PSScriptRoot,
     [string]$BackendRoot  = 'E:\www\Notiq\backend',
@@ -268,7 +268,7 @@ Write-Step 9 "Verifica..."
 if (-not $DryRun) {
     pm2 status $Pm2Name
 
-    # [BACKUP] 2026-09-02 — era una sonda SINGOLA su http://localhost:3001/health con
+    # [BACKUP] 2026-09-02 - era una sonda SINGOLA su http://localhost:3001/health con
     # -TimeoutSec 8. Due difetti, entrambi visti sul deploy della v1.11.0:
     #
     #   1. 'pm2 restart' ritorna appena pm2 ha forkato il processo, NON quando il
@@ -276,11 +276,11 @@ if (-not $DryRun) {
     #      cose. Node deve ancora caricare il grafo dei moduli, per giunta subito dopo
     #      che 'npm ci' ha cancellato e reinstallato node_modules: cache del filesystem
     #      fredda e antivirus che scansiona in accesso. La sonda perdeva la corsa e
-    #      dava ECONNREFUSED immediato — non un timeout scaduto, il che e' esattamente
+    #      dava ECONNREFUSED immediato - non un timeout scaduto, il che e' esattamente
     #      la firma della corsa e non di un problema di binding.
-    #   2. 'localhost' su Windows risolve prima ::1, mentre app.ts fa
-    #      listen({ host: '0.0.0.0' }), cioe' solo IPv4. Usare 127.0.0.1 toglie di
-    #      mezzo la questione invece di dipendere dall'ordine di risoluzione.
+    #   2. 'localhost' su Windows risolve prima ::1, mentre app.ts ascolta su
+    #      process.env.HOST || '127.0.0.1', cioe' solo IPv4. Usare 127.0.0.1 toglie
+    #      di mezzo la questione invece di dipendere dall'ordine di risoluzione.
     #
     # Il risultato era un WARN rosso su un deploy perfettamente riuscito: il tipo di
     # falso allarme che la volta dopo fa ignorare un allarme vero.
@@ -296,7 +296,7 @@ if (-not $DryRun) {
         }
     }
     if (-not $ok) {
-        Write-Warn2 "health check locale non riuscito dopo ~20s — controlla: pm2 logs $Pm2Name --lines 50"
+        Write-Warn2 "health check locale non riuscito dopo ~20s - controlla: pm2 logs $Pm2Name --lines 50"
     }
     # Sonda anti-E2E: con le route __e2e registrate la GET senza token darebbe 401; in prod non esistono -> 404.
     # Ha un suo retry (anche se la health e' fallita): senza risposta il deploy non e' verificato, quindi errore.

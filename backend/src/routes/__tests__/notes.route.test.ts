@@ -507,13 +507,13 @@ describe('POST /api/notes/:id/versions/:versionId/restore', () => {
     });
   });
 
-  it('still answers 200 { ok: true } when the live doc update fails', async () => {
+  it('answers 200 { ok: true, liveDocStale: true } when the live doc update fails', async () => {
     (restoreNoteVersion as any).mockResolvedValue({ ok: true, restoredContent: '{"type":"doc"}' });
     (replaceLiveDocContent as any).mockRejectedValue(new Error('boom'));
     const logError = vi.spyOn(app.log, 'error');
     const res = await call();
     expect(res.statusCode).toBe(200);
-    expect(JSON.parse(res.payload)).toEqual({ ok: true });
+    expect(JSON.parse(res.payload)).toEqual({ ok: true, liveDocStale: true });
     expect(logError).toHaveBeenCalled();
     logError.mockRestore();
   });

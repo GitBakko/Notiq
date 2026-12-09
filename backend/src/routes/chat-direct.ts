@@ -34,7 +34,7 @@ const directConversationBodySchema = z.object({
 
 const groupConversationBodySchema = z.object({
   title: z.string().min(1).max(100),
-  participantIds: z.array(z.string().uuid()).min(1),
+  participantIds: z.array(z.string().uuid()).min(1).max(100),
 });
 
 const adminPaginationSchema = z.object({

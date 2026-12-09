@@ -37,7 +37,7 @@ import { broadcastToConversation, notifyNewDirectMessage } from '../../chatWebSo
 import * as chatService from '../../services/chat-direct.service';
 import * as fileService from '../../services/chat-file.service';
 import prisma from '../../plugins/prisma';
-import { AppError } from '../../utils/errors';
+import { AppError, ForbiddenError } from '../../utils/errors';
 import chatDirectRoutes from '../chat-direct';
 
 const mockBroadcast = broadcastToConversation as any;
@@ -132,10 +132,41 @@ describe('POST /api/chat-direct/conversations/:id/files', () => {
     expect(mockNotify).not.toHaveBeenCalled();
   });
 
+  it('rejects an upload into a blocked DIRECT conversation with 403 and stores no file', async () => {
+    mockChat.sendMessage.mockRejectedValue(new ForbiddenError('errors.chat.blocked'));
+    const res = await upload('hello.txt');
+    expect(res.statusCode).toBe(403);
+    expect(res.json().message).toBe('errors.chat.blocked');
+    expect(mockFiles.uploadChatFile).not.toHaveBeenCalled();
+  });
+
   it('rejects a blocked extension with 400 before any message is created', async () => {
     const res = await upload('virus.exe');
     expect(res.statusCode).toBe(400);
     expect(mockChat.sendMessage).not.toHaveBeenCalled();
     expect(mockFiles.uploadChatFile).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/chat-direct/conversations/group participantIds bound', () => {
+  const ids = (n: number) => Array.from({ length: n }, (_, i) => `550e8400-e29b-41d4-a716-${String(i).padStart(12, '0')}`);
+  const post = (n: number) => app.inject({
+    method: 'POST',
+    url: '/api/chat-direct/conversations/group',
+    headers: { authorization: `Bearer ${authToken}` },
+    payload: { title: 'g', participantIds: ids(n) },
+  });
+
+  it('101 participantIds is rejected before the service runs', async () => {
+    const res = await post(101);
+    expect(res.statusCode).toBeGreaterThanOrEqual(400); // harness error handler maps ZodError to 500; the app handler gives 400
+    expect(mockChat.createGroupConversation).not.toHaveBeenCalled();
+  });
+
+  it('100 participantIds passes validation', async () => {
+    mockChat.createGroupConversation.mockResolvedValue({ id: 'g1' });
+    const res = await post(100);
+    expect(res.statusCode).toBe(200);
+    expect(mockChat.createGroupConversation).toHaveBeenCalledOnce();
   });
 });

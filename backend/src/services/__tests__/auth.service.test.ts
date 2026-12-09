@@ -42,6 +42,8 @@ vi.mock('../../hocuspocus', () => ({
   disconnectUserEverywhere: vi.fn(),
 }));
 
+vi.mock('../../chatWebSocket', () => ({ disconnectUserChat: vi.fn() }));
+
 vi.mock('../group.service', () => ({
   hasPendingGroupInvite: vi.fn().mockResolvedValue(false),
   processPendingGroupInvites: vi.fn().mockResolvedValue(undefined),
@@ -54,6 +56,7 @@ import * as inviteService from '../invite.service';
 import * as settingsService from '../settings.service';
 import * as groupService from '../group.service';
 import { disconnectUserEverywhere } from '../../hocuspocus';
+import { disconnectUserChat } from '../../chatWebSocket';
 import { disconnectUserFromAllBoards } from '../kanbanSSE';
 
 const prismaMock = prisma as any;
@@ -609,6 +612,12 @@ describe('resetPassword', () => {
     await resetPassword(RAW_TOKEN, NEW_PASSWORD);
 
     expect(disconnectUserEverywhere).toHaveBeenCalledWith(MOCK_USER_ID);
+  });
+
+  it('resetPassword closes chat sockets', async () => {
+    await resetPassword(RAW_TOKEN, NEW_PASSWORD);
+
+    expect(disconnectUserChat).toHaveBeenCalledWith(MOCK_USER_ID);
   });
 
   // The kanban heartbeat re-check is blind to tokenVersion: board access is still

@@ -225,6 +225,12 @@ describe('POST /api/auth/request (public)', () => {
     expect(mockInvite.createInvitationRequest).toHaveBeenCalledWith('newuser@example.com', expect.any(String));
   });
 
+  it('stores the request IP without the port', async () => {
+    mockInvite.createInvitationRequest.mockResolvedValue(undefined);
+    await app.inject({ method: 'POST', url: '/api/auth/request', remoteAddress: '203.0.113.7:51234', payload: { email: 'newuser@example.com' } });
+    expect(mockInvite.createInvitationRequest).toHaveBeenCalledWith('newuser@example.com', '203.0.113.7');
+  });
+
   it('silently succeeds when honeypot is filled (bot trap)', async () => {
     const res = await app.inject({
       method: 'POST',

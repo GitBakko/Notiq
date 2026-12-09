@@ -4,10 +4,12 @@ import logger from './utils/logger';
 import { sendMessage, editMessage, deleteMessage, setReaction, removeReaction, updateReadReceipt } from './services/chat-direct.service';
 import { createNotification } from './services/notification.service';
 import prisma from './plugins/prisma';
+import { AppError } from './utils/errors';
+import { z } from 'zod';
 
 // Use require to avoid DOM WebSocket type collision (dom lib in tsconfig)
 const { WebSocketServer, WebSocket: WsWebSocket } = require('ws') as {
-  WebSocketServer: new (opts: { noServer: boolean }) => WsServer;
+  WebSocketServer: new (opts: { noServer: boolean; maxPayload: number }) => WsServer;
   WebSocket: { OPEN: number };
 };
 
@@ -19,6 +21,7 @@ interface WsSocket {
   send(data: string): void;
   close(code?: number, reason?: string): void;
   ping(): void;
+  terminate(): void;
   on(event: string, handler: (...args: any[]) => void): void;
 }
 
@@ -32,7 +35,7 @@ interface WsServer {
 const JWT_SECRET = process.env.JWT_SECRET || '';
 
 // ─── State ─────────────────────────────────────────────────
-const chatWss: WsServer = new WebSocketServer({ noServer: true });
+const chatWss: WsServer = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 const userConnections = new Map<string, Set<WsSocket>>();
 const MAX_CONNECTIONS_PER_USER = 5;
 
@@ -42,6 +45,21 @@ const userActiveConversation = new Map<string, string>(); // userId → conversa
 // Anti-spam: debounce push notifications per user (max 1 push per 30s per sender)
 const lastPushSent = new Map<string, number>(); // `${recipientId}:${senderId}` → timestamp
 const PUSH_DEBOUNCE_MS = 30_000; // 30 seconds
+
+// Every inbound frame is validated here; an invalid frame is dropped and logged (no error event to the client).
+// Unknown extra keys are stripped (the client sends an extra conversationId on message:delete).
+const frameId = z.string().uuid();
+const conversationFrame = <T extends string>(type: T) => z.object({ type: z.literal(type), conversationId: frameId });
+const frameSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('message:send'), conversationId: frameId, content: z.string().min(1), replyToId: frameId.nullish(), tempId: z.string().max(64).optional() }),
+  z.object({ type: z.literal('message:edit'), messageId: frameId, content: z.string().min(1) }),
+  z.object({ type: z.literal('message:delete'), messageId: frameId }),
+  z.object({ type: z.literal('reaction:set'), messageId: frameId, emoji: z.string().min(1).max(32) }),
+  z.object({ type: z.literal('reaction:remove'), messageId: frameId }),
+  conversationFrame('typing:start'), conversationFrame('typing:stop'), conversationFrame('read:update'),
+  conversationFrame('conversation:focus'), conversationFrame('conversation:blur'),
+]);
+type ChatFrame = z.infer<typeof frameSchema>;
 
 // ─── Helpers ───────────────────────────────────────────────
 
@@ -68,11 +86,14 @@ function broadcastToUser(userId: string, event: object) {
 }
 
 // Broadcast to all participants of a conversation (except excludeUserId)
-async function broadcastToConversation(conversationId: string, event: object, excludeUserId?: string) {
+async function broadcastToConversation(conversationId: string, event: object, excludeUserId?: string, requireMember?: string) {
+  // Prisma drops an undefined filter and would match every conversation: fail closed
+  if (typeof conversationId !== 'string' || conversationId === '') return;
   const participants = await prisma.conversationParticipant.findMany({
     where: { conversationId },
     select: { userId: true },
   });
+  if (requireMember && !participants.some((p) => p.userId === requireMember)) return;
   const data = JSON.stringify(event);
   for (const p of participants) {
     if (p.userId === excludeUserId) continue;
@@ -104,6 +125,8 @@ async function getOnlineFriendIds(userId: string): Promise<string[]> {
 
 chatWss.on('connection', (ws: WsSocket) => {
   const userId = getUserId(ws);
+  // ws 8 closes the socket itself after a receiver error; without a listener the 'error' event would crash the process
+  ws.on('error', (err: unknown) => logger.warn({ err, userId }, 'Chat WS socket error'));
   if (!userId) { ws.close(4001, 'Not authenticated'); return; }
 
   // Track connection
@@ -121,10 +144,10 @@ chatWss.on('connection', (ws: WsSocket) => {
     if (ws.readyState === WsWebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'presence:init', onlineFriends }));
     }
-  });
+  }).catch((err) => logger.warn({ err, userId }, 'Chat presence update failed'));
 
   // Broadcast online status to friends
-  broadcastPresence(userId, true);
+  broadcastPresence(userId, true).catch((err) => logger.warn({ err, userId }, 'Chat presence update failed'));
 
   // Heartbeat
   const heartbeat = setInterval(() => {
@@ -138,12 +161,7 @@ chatWss.on('connection', (ws: WsSocket) => {
 
   // Message handler
   ws.on('message', (raw: unknown) => {
-    try {
-      const data: unknown = JSON.parse(String(raw));
-      handleMessage(ws, userId, data);
-    } catch (err) {
-      logger.warn({ err }, 'Invalid WS message');
-    }
+    onFrame(ws, userId, raw).catch((err) => logger.error({ err, userId }, 'Chat WS frame handler rejected'));
   });
 
   // Disconnect
@@ -153,7 +171,7 @@ chatWss.on('connection', (ws: WsSocket) => {
     if (conns?.size === 0) {
       userConnections.delete(userId);
       userActiveConversation.delete(userId);
-      broadcastPresence(userId, false);
+      broadcastPresence(userId, false).catch((err) => logger.warn({ err, userId }, 'Chat presence update failed'));
     }
   });
 });
@@ -216,110 +234,146 @@ export async function notifyNewDirectMessage(
 
 // ─── Message router ────────────────────────────────────────
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function handleMessage(ws: WsSocket, userId: string, data: any) {
+// Single guarded entry point: parse, validate, dispatch. Every promise is awaited in this try.
+async function onFrame(ws: WsSocket, userId: string, raw: unknown) {
+  let type: string | undefined;
   try {
-    switch (data.type) {
-      case 'message:send': {
-        const msg = await sendMessage(data.conversationId, userId, {
-          content: data.content,
-          replyToId: data.replyToId,
-        });
-        // Acknowledge to sender with DB-assigned ID
-        ws.send(JSON.stringify({ type: 'message:ack', tempId: data.tempId, message: msg }));
-        // Broadcast to others
-        await broadcastToConversation(data.conversationId, { type: 'message:new', message: msg }, userId);
-        // Tiered notifications for participants
-        await notifyNewDirectMessage(data.conversationId, userId, msg, data.content as string);
-        break;
-      }
-      case 'message:edit': {
-        const edited = await editMessage(data.messageId, userId, data.content);
-        await broadcastToConversation(edited.conversationId, {
-          type: 'message:edited', messageId: edited.id, content: edited.content, editedAt: edited.editedAt,
-        });
-        break;
-      }
-      case 'message:delete': {
-        const deletedId = await deleteMessage(data.messageId, userId);
-        // Need conversationId — get from message
-        const msg = await prisma.directMessage.findUnique({ where: { id: data.messageId }, select: { conversationId: true } });
-        if (msg) {
-          await broadcastToConversation(msg.conversationId, { type: 'message:deleted', messageId: deletedId });
-        }
-        break;
-      }
-      case 'reaction:set': {
-        const reactions = await setReaction(data.messageId, userId, data.emoji);
-        const rMsg = await prisma.directMessage.findUnique({ where: { id: data.messageId }, select: { conversationId: true } });
-        if (rMsg) {
-          await broadcastToConversation(rMsg.conversationId, { type: 'reaction:updated', messageId: data.messageId, reactions });
-        }
-        break;
-      }
-      case 'reaction:remove': {
-        const reactions = await removeReaction(data.messageId, userId);
-        const rmMsg = await prisma.directMessage.findUnique({ where: { id: data.messageId }, select: { conversationId: true } });
-        if (rmMsg) {
-          await broadcastToConversation(rmMsg.conversationId, { type: 'reaction:updated', messageId: data.messageId, reactions });
-        }
-        break;
-      }
-      case 'typing:start':
-      case 'typing:stop': {
-        await broadcastToConversation(data.conversationId, {
-          type: 'typing:indicator',
-          conversationId: data.conversationId,
-          userId,
-          isTyping: data.type === 'typing:start',
-        }, userId);
-        break;
-      }
-      case 'read:update': {
-        await updateReadReceipt(data.conversationId, userId);
-        await broadcastToConversation(data.conversationId, {
-          type: 'read:receipt',
-          conversationId: data.conversationId,
-          userId,
-          lastReadAt: new Date().toISOString(),
-        }, userId);
-        break;
-      }
-      case 'conversation:focus': {
-        // Track which conversation the user is actively viewing
-        userActiveConversation.set(userId, data.conversationId as string);
-        break;
-      }
-      case 'conversation:blur': {
-        // User left the conversation view
-        if (userActiveConversation.get(userId) === data.conversationId) {
-          userActiveConversation.delete(userId);
-        }
-        break;
-      }
-      default:
-        logger.warn({ type: data.type }, 'Unknown chat WS message type');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(String(raw));
+    } catch {
+      parsed = undefined;
     }
+    const parsedType = (parsed as { type?: unknown } | null | undefined)?.type;
+    type = typeof parsedType === 'string' ? parsedType.slice(0, 64) : undefined;
+    const result = frameSchema.safeParse(parsed);
+    if (!result.success) {
+      logger.warn({ userId, type }, 'Chat WS frame rejected');
+      return;
+    }
+    await handleMessage(ws, userId, result.data);
   } catch (err) {
-    logger.error({ err, type: data.type, userId }, 'Chat WS message handler error');
-    if (ws.readyState === WsWebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'error', message: (err as Error).message || 'Internal error' }));
+    logger.error({ err, type, userId }, 'Chat WS message handler error');
+    try {
+      if (ws.readyState === WsWebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'error', message: err instanceof AppError ? err.message : 'errors.common.internalError' }));
+      }
+    } catch (sendErr) {
+      logger.warn({ err: sendErr, userId }, 'Chat WS error reply failed');
+    }
+  }
+}
+
+async function handleMessage(ws: WsSocket, userId: string, data: ChatFrame) {
+  switch (data.type) {
+    case 'message:send': {
+      const msg = await sendMessage(data.conversationId, userId, {
+        content: data.content,
+        replyToId: data.replyToId ?? undefined,
+      });
+      // Acknowledge to sender with DB-assigned ID
+      ws.send(JSON.stringify({ type: 'message:ack', tempId: data.tempId, message: msg }));
+      // Broadcast to others
+      await broadcastToConversation(data.conversationId, { type: 'message:new', message: msg }, userId);
+      // Tiered notifications for participants
+      await notifyNewDirectMessage(data.conversationId, userId, msg, data.content);
+      break;
+    }
+    case 'message:edit': {
+      const edited = await editMessage(data.messageId, userId, data.content);
+      await broadcastToConversation(edited.conversationId, {
+        type: 'message:edited', messageId: edited.id, content: edited.content, editedAt: edited.editedAt,
+      });
+      break;
+    }
+    case 'message:delete': {
+      const deletedId = await deleteMessage(data.messageId, userId);
+      // Need conversationId — get from message
+      const msg = await prisma.directMessage.findUnique({ where: { id: data.messageId }, select: { conversationId: true } });
+      if (msg) {
+        await broadcastToConversation(msg.conversationId, { type: 'message:deleted', messageId: deletedId });
+      }
+      break;
+    }
+    case 'reaction:set': {
+      const reactions = await setReaction(data.messageId, userId, data.emoji);
+      const rMsg = await prisma.directMessage.findUnique({ where: { id: data.messageId }, select: { conversationId: true } });
+      if (rMsg) {
+        await broadcastToConversation(rMsg.conversationId, { type: 'reaction:updated', messageId: data.messageId, reactions });
+      }
+      break;
+    }
+    case 'reaction:remove': {
+      const reactions = await removeReaction(data.messageId, userId);
+      const rmMsg = await prisma.directMessage.findUnique({ where: { id: data.messageId }, select: { conversationId: true } });
+      if (rmMsg) {
+        await broadcastToConversation(rmMsg.conversationId, { type: 'reaction:updated', messageId: data.messageId, reactions });
+      }
+      break;
+    }
+    case 'typing:start':
+    case 'typing:stop': {
+      await broadcastToConversation(data.conversationId, {
+        type: 'typing:indicator',
+        conversationId: data.conversationId,
+        userId,
+        isTyping: data.type === 'typing:start',
+      }, userId, userId);
+      break;
+    }
+    case 'read:update': {
+      await updateReadReceipt(data.conversationId, userId);
+      await broadcastToConversation(data.conversationId, {
+        type: 'read:receipt',
+        conversationId: data.conversationId,
+        userId,
+        lastReadAt: new Date().toISOString(),
+      }, userId);
+      break;
+    }
+    case 'conversation:focus': {
+      // Track which conversation the user is actively viewing
+      userActiveConversation.set(userId, data.conversationId);
+      break;
+    }
+    case 'conversation:blur': {
+      // User left the conversation view
+      if (userActiveConversation.get(userId) === data.conversationId) {
+        userActiveConversation.delete(userId);
+      }
+      break;
+    }
+  }
+}
+
+/** Ends every open chat socket of a user (password reset/change, account deletion). */
+export function disconnectUserChat(userId: string): void {
+  for (const ws of [...(userConnections.get(userId) ?? [])]) {
+    try {
+      ws.terminate();
+    } catch (err) {
+      logger.error({ err, userId }, 'disconnectUserChat failed');
     }
   }
 }
 
 // ─── Authentication ────────────────────────────────────────
 
-function authenticateFromUrl(url: string): string | null {
+async function authenticateFromUrl(url: string): Promise<string | null> {
+  let decoded: { id?: string; userId?: string; tokenVersion?: number };
   try {
-    const params = new URL(url, 'http://localhost').searchParams;
-    const token = params.get('token');
+    const token = new URL(url, 'http://localhost').searchParams.get('token');
     if (!token) return null;
-    const decoded = jwt.verify(token, JWT_SECRET) as { id?: string; userId?: string };
-    return decoded.id || decoded.userId || null;
+    decoded = jwt.verify(token, JWT_SECRET) as typeof decoded;
   } catch {
     return null;
   }
+  const userId = decoded.id || decoded.userId;
+  if (!userId) return null;
+  // Same rule as the REST authenticate decorator and hocuspocus.ts. A DB error rejects; the caller answers 503.
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { tokenVersion: true } });
+  if (!user || (decoded.tokenVersion !== undefined && user.tokenVersion !== decoded.tokenVersion)) return null;
+  return userId;
 }
 
 // ─── Exports ───────────────────────────────────────────────

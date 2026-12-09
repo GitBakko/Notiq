@@ -8,10 +8,12 @@ import { useIsMobile } from '../../../hooks/useIsMobile';
 import { getMessages, getConversations, searchMessages, uploadChatFile, type DirectMessageDTO, type ConversationSummary } from '../chatService';
 import { useChatContext } from '../ChatContext';
 import type { ChatWsEvent } from '../useChatWebSocket';
+import { chatErrorKey } from '../../../utils/errorUtils';
 import MessageBubble from './MessageBubble';
 import MessageInput from './MessageInput';
 import ReactionPicker from './ReactionPicker';
 import EmojiPicker from './EmojiPicker';
+
 
 interface ConversationViewProps {
   conversationId: string;
@@ -257,6 +259,12 @@ export default function ConversationView({ conversationId, onBack }: Conversatio
       queryClient.invalidateQueries({ queryKey: ['chat', 'conversations'] });
     };
 
+    // Server-side refusal (blocked, not a participant...): never show the raw string.
+    const handleError = (event: ChatWsEvent) => {
+      toast.error(t(chatErrorKey(event.message)));
+    };
+
+    on('error', handleError);
     on('message:ack', handleAck);
     on('message:new', handleNewMessage);
     on('message:edited', handleEditMessage);
@@ -266,6 +274,7 @@ export default function ConversationView({ conversationId, onBack }: Conversatio
     on('read:receipt', handleReadReceipt);
 
     return () => {
+      off('error', handleError);
       off('message:ack', handleAck);
       off('message:new', handleNewMessage);
       off('message:edited', handleEditMessage);
@@ -274,7 +283,7 @@ export default function ConversationView({ conversationId, onBack }: Conversatio
       off('reaction:updated', handleReaction);
       off('read:receipt', handleReadReceipt);
     };
-  }, [conversationId, currentUser?.id, on, off, send, queryClient]);
+  }, [conversationId, currentUser?.id, on, off, send, queryClient, t]);
 
   // Send read receipt + conversation focus tracking on open
   useEffect(() => {
@@ -364,7 +373,7 @@ export default function ConversationView({ conversationId, onBack }: Conversatio
       } else if (status === 400 && serverMsg?.includes('blockedFileType')) {
         toast.error(t('chat.blockedFileType'));
       } else {
-        toast.error(t('common.genericError'));
+        toast.error(t(chatErrorKey(err)));
       }
     }
   }, [conversationId, queryClient, t]);

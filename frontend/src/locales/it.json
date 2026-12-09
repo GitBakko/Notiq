@@ -302,7 +302,8 @@
       "restored": "Versione ripristinata.",
       "restoreFailed": "Ripristino non riuscito.",
       "confirmTitle": "Ripristinare questa versione?",
-      "confirmMessage": "Il contenuto attuale viene prima salvato come nuova versione, quindi l'operazione è reversibile."
+      "confirmMessage": "Il contenuto attuale viene prima salvato come nuova versione, quindi l'operazione è reversibile.",
+      "restoredLiveStale": "Versione ripristinata, ma la nota è aperta su un altro dispositivo, che potrebbe non mostrarla e sovrascriverla. Chiudi e riapri la nota lì."
     }
   },
   "tasks": {
@@ -2197,7 +2198,14 @@
       "internalError": "Errore interno del server",
       "notFound": "Non trovato",
       "networkError": "Errore di rete. Controlla la connessione e riprova.",
-      "unknownError": "Qualcosa è andato storto. Riprova."
+      "unknownError": "Qualcosa è andato storto. Riprova.",
+      "serviceUnavailable": "Servizio temporaneamente non disponibile. Riprova tra poco.",
+      "rateLimited": "Troppe richieste. Riprova più tardi."
+    },
+    "chat": {
+      "blocked": "Non puoi inviare messaggi a questo utente.",
+      "notParticipant": "Non fai più parte di questa conversazione.",
+      "messageTooLong": "Messaggio troppo lungo (massimo 5000 caratteri)."
     },
     "notes": {
       "idConflict": "Esiste già una nota con questo identificativo.",

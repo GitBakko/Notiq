@@ -1,5 +1,5 @@
 import prisma from '../plugins/prisma';
-import { NotFoundError, ForbiddenError, BadRequestError, ConflictError } from '../utils/errors';
+import { NotFoundError, ForbiddenError, BadRequestError, ConflictError, isPrismaError } from '../utils/errors';
 import logger from '../utils/logger';
 import { createNotification } from './notification.service';
 
@@ -129,6 +129,11 @@ export async function acceptFriendRequest(requestId: string, userId: string) {
     throw new BadRequestError('friendship.errors.requestNotPending');
   }
 
+  // Check the block before consuming the request
+  if (await isBlocked(userId, request.fromId)) {
+    throw new ForbiddenError('friendship.errors.blocked');
+  }
+
   await prisma.friendRequest.update({
     where: { id: requestId },
     data: { status: 'ACCEPTED' },
@@ -211,19 +216,30 @@ export async function getSentRequests(userId: string) {
 }
 
 export async function blockFriend(userId: string, friendId: string) {
+  if (userId === friendId) throw new BadRequestError('friendship.errors.cannotAddSelf');
   const [userAId, userBId] = orderedIds(userId, friendId);
   const blockedStatus = userId === userAId ? 'BLOCKED_BY_A' : 'BLOCKED_BY_B';
 
-  await prisma.$transaction(async (tx) => {
-    // Update or create friendship with blocked status
-    await tx.friendship.upsert({
-      where: { userAId_userBId: { userAId, userBId } },
-      update: { status: blockedStatus },
-      create: { userAId, userBId, status: blockedStatus },
+  const run = () => prisma.$transaction(async (tx) => {
+    // The conditional UPDATE re-checks its WHERE after the row lock: the flip is atomic
+    const { count } = await tx.friendship.updateMany({
+      where: { userAId, userBId, status: 'ACTIVE' },
+      data: { status: blockedStatus },
     });
 
-    // Find DIRECT conversation between the two users
-    const conversation = await tx.conversation.findFirst({
+    if (count === 0) {
+      // shortcut: one status column holds at most one block, so a block-back is refused, not stored; a UserBlock table is planned for mutual blocks
+      const current = await tx.friendship.findUnique({
+        where: { userAId_userBId: { userAId, userBId } },
+        select: { status: true },
+      });
+      if (current?.status === blockedStatus) return false;
+      if (current) throw new ForbiddenError('friendship.errors.blocked');
+      await tx.friendship.create({ data: { userAId, userBId, status: blockedStatus } });
+    }
+
+    // Messages, participants, reactions and files cascade from the conversation
+    await tx.conversation.deleteMany({
       where: {
         type: 'DIRECT',
         AND: [
@@ -231,46 +247,42 @@ export async function blockFriend(userId: string, friendId: string) {
           { participants: { some: { userId: friendId } } },
         ],
       },
-      select: { id: true },
     });
-
-    if (conversation) {
-      // Delete all messages first, then the conversation
-      await tx.directMessage.deleteMany({
-        where: { conversationId: conversation.id },
-      });
-      await tx.conversation.delete({
-        where: { id: conversation.id },
-      });
-    }
+    // A block withdraws any consent between the two: drop their requests, whatever the status
+    await tx.friendRequest.deleteMany({
+      where: { OR: [{ fromId: userId, toId: friendId }, { fromId: friendId, toId: userId }] },
+    });
+    return true;
   });
 
-  logger.info({ userId, friendId, blockedStatus }, 'User blocked');
+  let written: boolean;
+  try {
+    written = await run();
+  } catch (err) {
+    // Concurrent create: the second run decides through updateMany / the read
+    if (!isPrismaError(err, 'P2002')) throw err;
+    written = await run();
+  }
+
+  if (written) logger.info({ userId, friendId, blockedStatus }, 'User blocked');
 }
 
 export async function unblockFriend(userId: string, friendId: string) {
   const [userAId, userBId] = orderedIds(userId, friendId);
+  const blockedStatus = userId === userAId ? 'BLOCKED_BY_A' : 'BLOCKED_BY_B';
 
-  const friendship = await prisma.friendship.findUnique({
-    where: { userAId_userBId: { userAId, userBId } },
+  // Unblock removes the row: the two become strangers, never friends
+  const { count } = await prisma.friendship.deleteMany({
+    where: { userAId, userBId, status: blockedStatus },
   });
 
-  if (!friendship) {
-    throw new NotFoundError('friendship.errors.notFound');
-  }
-
-  // Verify the blocker is the current user
-  const isBlockerA = friendship.status === 'BLOCKED_BY_A' && userId === userAId;
-  const isBlockerB = friendship.status === 'BLOCKED_BY_B' && userId === userBId;
-
-  if (!isBlockerA && !isBlockerB) {
+  if (count === 0) {
+    const friendship = await prisma.friendship.findUnique({
+      where: { userAId_userBId: { userAId, userBId } },
+    });
+    if (!friendship) throw new NotFoundError('friendship.errors.notFound');
     throw new ForbiddenError('friendship.errors.notBlocker');
   }
-
-  await prisma.friendship.update({
-    where: { userAId_userBId: { userAId, userBId } },
-    data: { status: 'ACTIVE' },
-  });
 
   logger.info({ userId, friendId }, 'User unblocked');
 }
@@ -279,6 +291,21 @@ export async function isBlocked(userId: string, friendId: string): Promise<boole
   const friendship = await getFriendship(userId, friendId);
   if (!friendship) return false;
   return friendship.status === 'BLOCKED_BY_A' || friendship.status === 'BLOCKED_BY_B';
+}
+
+export async function isBlockedWithAny(userId: string, otherIds: string[]): Promise<boolean> {
+  if (otherIds.length === 0) return false;
+  const row = await prisma.friendship.findFirst({
+    where: {
+      status: { in: ['BLOCKED_BY_A', 'BLOCKED_BY_B'] },
+      OR: [
+        { userAId: userId, userBId: { in: otherIds } },
+        { userBId: userId, userAId: { in: otherIds } },
+      ],
+    },
+    select: { userAId: true },
+  });
+  return row !== null;
 }
 
 export async function getAutoFriendCandidates(userId: string) {

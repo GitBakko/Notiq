@@ -7,6 +7,7 @@ import { MultipartFile } from '@fastify/multipart';
 import { BadRequestError, NotFoundError } from '../utils/errors';
 import { logEvent } from './audit.service';
 import { disconnectUserEverywhere } from '../hocuspocus';
+import { disconnectUserChat } from '../chatWebSocket';
 import { disconnectUserFromAllBoards } from './kanbanSSE';
 
 const UPLOADS_DIR = path.join(process.cwd(), 'uploads/avatars');
@@ -109,6 +110,7 @@ export const changePassword = async (userId: string, oldPassword: string, newPas
   // the ones already through it. The kanban heartbeat would catch the streams within one
   // tick, but a password change is the revocation with a live adversary — end it now.
   disconnectUserEverywhere(userId);
+  disconnectUserChat(userId);
   disconnectUserFromAllBoards(userId);
 
   logEvent(userId, 'PASSWORD_CHANGED');

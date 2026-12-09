@@ -289,6 +289,7 @@ export const getNoteVersions = async (noteId: string): Promise<NoteVersionDto[]>
   return data;
 };
 
-export const restoreNoteVersion = async (noteId: string, versionId: string): Promise<void> => {
-  await api.post(`/notes/${noteId}/versions/${versionId}/restore`);
+export const restoreNoteVersion = async (noteId: string, versionId: string): Promise<{ ok: true; liveDocStale?: boolean }> => {
+  const { data } = await api.post<{ ok: true; liveDocStale?: boolean }>(`/notes/${noteId}/versions/${versionId}/restore`);
+  return data;
 };

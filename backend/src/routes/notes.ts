@@ -136,13 +136,15 @@ export default async function (fastify: FastifyInstance) {
       },
     });
     // An open collab session keeps the OLD Y doc in memory; its next store() would undo the restore.
+    let liveDocStale = false;
     if (restoredContent) {
       try {
         await replaceLiveDocContent(id, restoredContent);
       } catch (err) {
+        liveDocStale = true;
         request.log.error({ err, noteId: id }, 'restore: live collab doc not updated — open sessions may overwrite it');
       }
     }
-    return { ok: true };
+    return { ok: true, ...(liveDocStale ? { liveDocStale: true } : {}) };
   });
 }

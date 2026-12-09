@@ -185,7 +185,7 @@ export default async function vaultRoutes(fastify: FastifyInstance) {
   // Recupero con la chiave root (spec §3.2). Il path di complete e' la stringa firmata da verifyVkProof: non cambiarlo.
   fastify.post('/recovery', limit(3, '1 hour'), async (request, reply) => {
     const b = parse(recoveryCreateSchema, request.body);
-    const result = await recoveryService.createRecoveryRequest(request.user.id, bytes(b.clientEphPub), b.reason, request.ip, request.headers['user-agent'] ?? '');
+    const result = await recoveryService.createRecoveryRequest(request.user.id, bytes(b.clientEphPub), b.reason, clientIpKey(request), request.headers['user-agent'] ?? '');
     return reply.status(201).send(result);
   });
 

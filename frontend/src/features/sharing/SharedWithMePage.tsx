@@ -11,6 +11,7 @@ import clsx from 'clsx';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import api from '../../lib/api';
 import { queryKeys } from '../../lib/queryKeys';
+import { chatErrorKey } from '../../utils/errorUtils';
 import { useUIStore } from '../../store/uiStore';
 
 interface SharedNote {
@@ -127,8 +128,8 @@ export default function SharedWithMePage() {
     try {
       await getOrCreateDirectConversation(userId);
       navigate('/chat');
-    } catch {
-      toast.error(t('common.genericError'));
+    } catch (e) {
+      toast.error(t(chatErrorKey(e)));
     }
   };
   const queryClient = useQueryClient();
