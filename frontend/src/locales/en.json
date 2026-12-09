@@ -1648,6 +1648,7 @@
       "restoreWarnsNoteOpenElsewhere": "Restoring a version now warns you when the note is open on another device that may not show it.",
       "chatMessageLimit": "Chat messages are limited to 5000 characters.",
       "vaultNoTooManyRequests": "Opening the vault several times in a row no longer triggers the too-many-requests error.",
+      "firstNoteSyncs": "A note created right after your first sign-in, before the notebooks finished loading, now reaches the server instead of staying only on this device.",
       "vaultNewRecoveryKey": "Vault: new recovery key. The next time you unlock the vault you will be asked to generate a new Recovery Kit.",
       "vaultRecoveryAdminNotify": "Administrators are notified by email and in the app when someone requests a vault recovery.",
       "vaultKitSheetNoDeadEnd": "The Recovery Kit screen no longer blocks the vault after a network error.",
