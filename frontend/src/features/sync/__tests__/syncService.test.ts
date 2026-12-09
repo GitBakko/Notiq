@@ -97,6 +97,7 @@ vi.mock('i18next', () => ({ default: { t: (k: string) => k } }));
 // ---------------------------------------------------------------------------
 
 import { syncPull, syncPush, retryFailedSyncItems, takeNotebookCreateConflict } from '../syncService';
+import { stampSyncedValues } from '../../../lib/syncStamp';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -3567,5 +3568,496 @@ describe('syncPull notebook adoption (first-note race)', () => {
     expect(mockApi.post).toHaveBeenCalledWith('/notes', expect.objectContaining({ title: '', notebookId: 'nb-server', id: 'note-n' }));
     expect(mockApi.post).not.toHaveBeenCalledWith('/notebooks', expect.anything());
     expect(queue.find(i => i.id === 2)).toBeUndefined();
+  });
+});
+
+// A pull prunes local 'synced' rows the server snapshot lacks. A CREATE pushed after the server built the
+// snapshot but marked synced before the pull's transaction reads Dexie must not be taken for a remote delete.
+// The push stamps syncedAtMs on the row (persisted, so a push from another tab counts too); the pull spares a row
+// stamped at or after the moment it asked the server for its snapshot.
+describe('syncPull does not prune rows pushed during the pull', () => {
+  // Strictly ticking clock: the stamp and the pull's start are compared in ms, and two calls in one ms must not tie.
+  let clock = Date.now();
+  beforeEach(() => { vi.spyOn(Date, 'now').mockImplementation(() => ++clock); });
+  afterEach(() => { vi.mocked(Date.now).mockRestore(); });
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Vitest fake: rows of any entity
+  type Row = Record<string, any>;
+
+  /** Stateful in-memory stand-in for a Dexie table: only the calls syncPull/syncPush make. */
+  const fakeTable = (t: Row, rows: Row[]) => {
+    const query = (src: () => Row[]) => {
+      const preds: ((r: Row) => boolean)[] = [];
+      const hits = () => src().filter(r => preds.every(p => p(r)));
+      const q = {
+        and: (f: (r: Row) => boolean) => { preds.push(f); return q; },
+        filter: (f: (r: Row) => boolean) => { preds.push(f); return q; },
+        toArray: async () => hits().map(r => ({ ...r })),
+        count: async () => hits().length,
+        delete: async () => { for (const r of hits()) rows.splice(rows.indexOf(r), 1); },
+      };
+      return q;
+    };
+    const find = (k: unknown) => rows.find(r => r.id === k);
+    t.where = vi.fn((field: string) => ({
+      equals: (v: unknown) => query(() => rows.filter(r => r[field] === v)),
+      notEqual: (v: unknown) => query(() => rows.filter(r => r[field] !== v)),
+    }));
+    t.filter = vi.fn((f: (r: Row) => boolean) => query(() => rows).filter(f));
+    t.orderBy = vi.fn((field: string) => query(() => [...rows].sort((a, b) => a[field] - b[field])));
+    t.toArray = vi.fn(async () => rows.map(r => ({ ...r })));
+    t.get = vi.fn(async (k: unknown) => { const r = find(k); return r ? { ...r } : undefined; });
+    t.bulkGet = vi.fn(async (ks: unknown[]) => ks.map(k => { const r = find(k); return r ? { ...r } : undefined; }));
+    // Same stamping as the DBCore middleware (lib/syncStamp.ts): the app writes 'synced' rows through it.
+    t.update = vi.fn(async (k: unknown, ch: Row) => { const r = find(k); if (!r) return 0; Object.assign(r, stampSyncedValues([{ ...r, ...ch }], () => ch, Date.now())[0]); return 1; });
+    t.delete = vi.fn(async (k: unknown) => { const i = rows.findIndex(r => r.id === k); if (i >= 0) rows.splice(i, 1); });
+    t.bulkDelete = vi.fn(async (ks: unknown[]) => { for (const k of ks) { const i = rows.findIndex(r => r.id === k); if (i >= 0) rows.splice(i, 1); } });
+    t.bulkPut = vi.fn(async (rs: Row[]) => { for (const r of stampSyncedValues(rs, () => undefined, Date.now())) { const i = rows.findIndex(x => x.id === r.id); if (i >= 0) rows[i] = r; else rows.push(r); } });
+    t.put = vi.fn(async (row: Row) => { const r = stampSyncedValues([row], () => undefined, Date.now())[0]; const i = rows.findIndex(x => x.id === r.id); if (i >= 0) rows[i] = r; else rows.push(r); });
+    return rows;
+  };
+
+  const TABLES = ['notes', 'notebooks', 'tags', 'taskLists', 'taskItems', 'kanbanBoards', 'kanbanColumns', 'kanbanCards', 'syncQueue'] as const;
+  const old = '2026-01-01T00:00:00.000Z';
+  let seq = 0;
+  const uid = (p: string) => `${p}-pullguard-${++seq}`;
+
+  interface Case {
+    label: string;
+    table: (typeof TABLES)[number];
+    entity: string;
+    /** The pull GET held open while the push runs. */
+    holdUrl: (id: string) => string;
+    /** Server responses by url; the held url answers with its entry once released, everything else with []. */
+    server: (id: string) => Record<string, unknown>;
+    /** Local rows by table (the target row is created with syncStatus 'created'). */
+    rows: (id: string) => Partial<Record<(typeof TABLES)[number], Row[]>>;
+    data: (id: string) => Row;
+  }
+
+  const board = (id: string) => ({ id, title: 'B', ownerId: 'user-1', viewerId: 'user-1', ownership: 'owned', columnCount: 0, cardCount: 0, createdAt: old, updatedAt: old });
+  const synced = (r: Row) => ({ ...r, syncStatus: 'synced' });
+  // The board a column/card case hangs on: one per child id, so each test has its own board detail GET.
+  const boardOf = (id: string) => `kb-of-${id}`;
+
+  const cases: Case[] = [
+    {
+      label: 'notes', table: 'notes', entity: 'NOTE',
+      holdUrl: () => '/notes?includeTrashed=true&all=1', server: () => ({}),
+      rows: id => ({ notes: [{ id, title: 'N', content: '', notebookId: 'nb-x', userId: 'user-1', ownership: 'owned', updatedAt: old, createdAt: old, tags: [], attachments: [], isTrashed: false, syncStatus: 'created' }] }),
+      data: id => ({ id, title: 'N', notebookId: 'nb-x' }),
+    },
+    {
+      label: 'notebooks', table: 'notebooks', entity: 'NOTEBOOK',
+      holdUrl: () => '/notebooks', server: () => ({}),
+      rows: id => ({ notebooks: [{ id, name: `Name ${id}`, userId: 'user-1', createdAt: old, updatedAt: old, syncStatus: 'created' }] }),
+      data: id => ({ id, name: `Name ${id}` }),
+    },
+    {
+      label: 'tags', table: 'tags', entity: 'TAG',
+      holdUrl: () => '/tags', server: () => ({}),
+      rows: id => ({ tags: [{ id, name: `Tag ${id}`, userId: 'user-1', syncStatus: 'created' }] }),
+      data: id => ({ id, name: `Tag ${id}` }),
+    },
+    {
+      label: 'task lists', table: 'taskLists', entity: 'TASK_LIST',
+      holdUrl: () => '/tasklists', server: () => ({}),
+      rows: id => ({
+        taskLists: [{ id, title: 'L', userId: 'user-1', ownership: 'owned', updatedAt: old, createdAt: old, syncStatus: 'created' }],
+        taskItems: [{ id: `${id}-item`, taskListId: id, text: 'x', syncStatus: 'synced' }],
+      }),
+      data: () => ({ title: 'L' }),
+    },
+    {
+      label: 'owned boards', table: 'kanbanBoards', entity: 'KANBAN_BOARD',
+      holdUrl: () => '/kanban/boards', server: () => ({}),
+      rows: id => ({ kanbanBoards: [{ ...board(id), syncStatus: 'created' }] }),
+      data: () => ({ title: 'B' }),
+    },
+    {
+      label: 'columns', table: 'kanbanColumns', entity: 'KANBAN_COLUMN',
+      holdUrl: id => `/kanban/boards/${boardOf(id)}`,
+      server: id => ({ '/kanban/boards': [board(boardOf(id))], [`/kanban/boards/${boardOf(id)}`]: { ...board(boardOf(id)), columns: [] } }),
+      rows: id => ({
+        kanbanBoards: [synced(board(boardOf(id)))],
+        kanbanColumns: [{ id, title: 'C', position: 0, boardId: boardOf(id), isCompleted: false, syncStatus: 'created' }],
+      }),
+      data: id => ({ boardId: boardOf(id), title: 'C', position: 0 }),
+    },
+    {
+      label: 'cards', table: 'kanbanCards', entity: 'KANBAN_CARD',
+      holdUrl: id => `/kanban/boards/${boardOf(id)}`,
+      server: id => ({
+        '/kanban/boards': [board(boardOf(id))],
+        [`/kanban/boards/${boardOf(id)}`]: { ...board(boardOf(id)), columns: [{ id: `${id}-col`, title: 'C', position: 0, isCompleted: false, cards: [] }] },
+      }),
+      rows: id => ({
+        kanbanBoards: [synced(board(boardOf(id)))],
+        kanbanColumns: [{ id: `${id}-col`, title: 'C', position: 0, boardId: boardOf(id), isCompleted: false, syncStatus: 'synced' }],
+        kanbanCards: [{ id, title: 'K', boardId: boardOf(id), columnId: `${id}-col`, position: 0, updatedAt: old, createdAt: old, syncStatus: 'created' }],
+      }),
+      data: id => ({ columnId: `${id}-col`, title: 'K', position: 0 }),
+    },
+  ];
+
+  /** Fresh fake DB, server answers and a queued CREATE of the case's row; `hold` gates the case's GET. */
+  // Queue item ids key the module's backoff map, which outlives a test: never reuse one from another test.
+  const qid = () => 900000 + ++seq;
+  const arm = (c: Case, id: string, opts: { hold: boolean; queued?: Row; server?: (base: Record<string, unknown>) => Record<string, unknown> } = { hold: true }) => {
+    const rows: Record<string, Row[]> = {};
+    const seed = c.rows(id);
+    for (const k of TABLES) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Vitest fake: dynamic table access by key
+      rows[k] = fakeTable((mockDb as Record<string, any>)[k], [...(seed[k] ?? [])]);
+    }
+    rows.syncQueue.push(opts.queued ?? { id: qid(), userId: 'user-1', createdAt: Date.now(), type: 'CREATE', entity: c.entity, entityId: id, data: c.data(id) });
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const server = opts.server ? opts.server(c.server(id)) : c.server(id);
+    const heldUrl = c.holdUrl(id);
+    mockApi.get.mockImplementation((url: string) => {
+      const res = Promise.resolve({ data: server[url] ?? [] });
+      return opts.hold && url === heldUrl ? gate.then(() => res) : res;
+    });
+    mockApi.post.mockResolvedValue({ data: {} });
+    return { rows, release, heldUrl, has: () => rows[c.table].some(r => r.id === id) };
+  };
+
+  it.each(cases)('$label: a row pushed while the pull GET is in flight survives that pull', async (c) => {
+    const id = uid(c.label.replace(' ', '-'));
+    const a = arm(c, id);
+
+    const pull = syncPull();
+    await vi.waitFor(() => expect(mockApi.get).toHaveBeenCalledWith(a.heldUrl));
+    expect(await syncPush()).toBe(true);
+    expect(a.rows[c.table].find(r => r.id === id)?.syncStatus).toBe('synced'); // precondition of the race
+    a.release();
+    await pull;
+
+    expect(a.has()).toBe(true);
+  });
+
+  it.each(cases)('$label: a row pushed before the pull started and missing from the server is deleted', async (c) => {
+    const id = uid(c.label.replace(' ', '-'));
+    const a = arm(c, id, { hold: false });
+
+    expect(await syncPush()).toBe(true);
+    expect(a.rows[c.table].find(r => r.id === id)?.syncStatus).toBe('synced');
+    await syncPull();
+
+    expect(a.has()).toBe(false);
+  });
+
+  it.each(cases)('$label: the next pull, started after the push, deletes the row still missing from the server', async (c) => {
+    const id = uid(c.label.replace(' ', '-'));
+    const a = arm(c, id);
+
+    const pull = syncPull();
+    await vi.waitFor(() => expect(mockApi.get).toHaveBeenCalledWith(a.heldUrl));
+    await syncPush();
+    a.release();
+    await pull;
+    expect(a.has()).toBe(true);
+
+    await syncPull();
+
+    expect(a.has()).toBe(false);
+  });
+
+  it.each(cases)('$label: the push stamps syncedAtMs together with syncStatus', async (c) => {
+    const id = uid(c.label.replace(' ', '-'));
+    const a = arm(c, id, { hold: false });
+    const before = Date.now();
+
+    expect(await syncPush()).toBe(true);
+
+    const row = a.rows[c.table].find(r => r.id === id)!;
+    expect(row.syncStatus).toBe('synced');
+    expect(row.syncedAtMs).toBeGreaterThan(before);
+  });
+
+  // Another tab shares the IndexedDB but not this module's memory: only what it writes to Dexie can protect the row.
+  it.each(cases)('$label: a row another tab marked synced during the pull survives that pull', async (c) => {
+    const id = uid(c.label.replace(' ', '-'));
+    const a = arm(c, id);
+
+    const pull = syncPull();
+    await vi.waitFor(() => expect(mockApi.get).toHaveBeenCalledWith(a.heldUrl));
+    Object.assign(a.rows[c.table].find(r => r.id === id)!, { syncStatus: 'synced', syncedAtMs: Date.now() });
+    a.release();
+    await pull;
+
+    expect(a.has()).toBe(true);
+  });
+
+  const unstamped = cases.flatMap(c => [
+    { name: `${c.label}: no stamp`, c, stamped: false },
+    { name: `${c.label}: a stamp from before the pull`, c, stamped: true },
+  ]);
+  it.each(unstamped)('$name: a synced row missing from the server is still deleted', async ({ c, stamped }) => {
+    const id = uid(c.label.replace(' ', '-'));
+    const a = arm(c, id, { hold: false });
+    Object.assign(a.rows[c.table].find(r => r.id === id)!, { syncStatus: 'synced', ...(stamped ? { syncedAtMs: Date.now() } : {}) });
+
+    await syncPull();
+
+    expect(a.has()).toBe(false);
+  });
+
+  // contentVersion alone would call the board done: a spared row must make the next pull fetch its details again.
+  describe('board details after a spared row', () => {
+    const detailCases = cases.filter(c => c.label === 'columns' || c.label === 'cards');
+    const listed = (base: Record<string, unknown>, id: string) => ({ ...base, '/kanban/boards': [{ ...board(boardOf(id)), contentVersion: 'v1', columnCount: 1 }] });
+    const detailGets = (url: string) => mockApi.get.mock.calls.filter(([u]) => u === url).length;
+
+    it.each(detailCases)('$label: the next pull fetches the board details again and prunes the row then', async (c) => {
+      const id = uid(c.label);
+      const a = arm(c, id, { hold: true, server: base => listed(base, id) });
+
+      const pull = syncPull();
+      await vi.waitFor(() => expect(detailGets(a.heldUrl)).toBe(1));
+      Object.assign(a.rows[c.table].find(r => r.id === id)!, { syncStatus: 'synced', syncedAtMs: Date.now() });
+      a.release();
+      await pull;
+      expect(a.has()).toBe(true);
+
+      await syncPull();
+
+      expect(detailGets(a.heldUrl)).toBe(2);
+      expect(a.has()).toBe(false);
+    });
+
+    it.each(detailCases)('$label: a pull that spared nothing does not fetch unchanged board details again', async (c) => {
+      const id = uid(c.label);
+      const a = arm(c, id, { hold: false, server: base => listed(base, id) });
+
+      await syncPull();
+      await syncPull();
+
+      expect(detailGets(a.heldUrl)).toBe(1);
+    });
+  });
+
+  it('a task list that survives the pull keeps its items', async () => {
+    const c = cases.find(x => x.label === 'task lists')!;
+    const id = uid('tl-items');
+    const a = arm(c, id);
+
+    const pull = syncPull();
+    await vi.waitFor(() => expect(mockApi.get).toHaveBeenCalledWith(a.heldUrl));
+    await syncPush();
+    a.release();
+    await pull;
+
+    expect(a.rows.taskItems.some(i => i.taskListId === id)).toBe(true);
+  });
+
+  it('a task list pruned by a later pull takes its items with it', async () => {
+    const c = cases.find(x => x.label === 'task lists')!;
+    const id = uid('tl-cascade');
+    const a = arm(c, id, { hold: false });
+
+    await syncPush();
+    await syncPull();
+
+    expect(a.rows.taskItems.some(i => i.taskListId === id)).toBe(false);
+  });
+
+  it('a NOTE UPDATE that fails with 404 during the pull does not spare the note', async () => {
+    const c = cases[0];
+    const id = uid('note-update-404');
+    const a = arm(c, id, {
+      hold: true,
+      queued: { id: qid(), userId: 'user-1', createdAt: Date.now(), type: 'UPDATE', entity: 'NOTE', entityId: id, data: { title: 'T' } },
+    });
+    a.rows.notes[0].syncStatus = 'synced';
+    mockApi.put.mockRejectedValue({ response: { status: 404 } });
+
+    const pull = syncPull();
+    await vi.waitFor(() => expect(mockApi.get).toHaveBeenCalledWith(a.heldUrl));
+    expect(await syncPush()).toBe(false);
+    a.release();
+    await pull;
+
+    expect(a.has()).toBe(false);
+  });
+
+  // The stamp belongs to the Dexie layer (a DBCore middleware): any writer of a 'synced' row leaves it, so a pull
+  // can tell "missing because the snapshot is older" from "deleted on the server" whoever wrote the row.
+  describe('the stamp comes from every writer of a synced row', () => {
+    const byLabel = (l: string) => cases.find(c => c.label === l)!;
+    const rowOf = (a: ReturnType<typeof arm>, c: Case, id: string) => a.rows[c.table].find(r => r.id === id)!;
+
+    // gap 1: SSE echo / board refetch put whole rows 'synced' without a stamp
+    it('cards: an SSE-style put of the synced card during the board GET keeps it through that pull', async () => {
+      const c = byLabel('cards');
+      const id = uid('card-sse');
+      const a = arm(c, id);
+
+      const pull = syncPull();
+      await vi.waitFor(() => expect(mockApi.get).toHaveBeenCalledWith(a.heldUrl));
+      // updatedAt past the queue item: the push's own settle check skips the card, so only this put can protect it.
+      await mockDb.kanbanCards.put({ ...rowOf(a, c, id), updatedAt: new Date(Date.now() + 60_000).toISOString(), syncStatus: 'synced' });
+      expect(await syncPush()).toBe(true);
+      a.release();
+      await pull;
+
+      expect(a.has()).toBe(true);
+    });
+
+    it('columns: a refetch-style put after the push keeps the column through the pull', async () => {
+      const c = byLabel('columns');
+      const id = uid('col-refetch');
+      const a = arm(c, id);
+
+      const pull = syncPull();
+      await vi.waitFor(() => expect(mockApi.get).toHaveBeenCalledWith(a.heldUrl));
+      expect(await syncPush()).toBe(true);
+      const { syncedAtMs: dropped, ...fresh } = rowOf(a, c, id); // a refetch writes the server shape: no stamp
+      expect(dropped).toEqual(expect.any(Number)); // precondition: the push stamped it, so this put really erases one
+      await mockDb.kanbanColumns.put({ ...fresh, syncStatus: 'synced' });
+      a.release();
+      await pull;
+
+      expect(a.has()).toBe(true);
+    });
+
+    // gap 2: a faster pull's bulkPut must not erase the stamp a slower, older pull relies on
+    it('an older pull does not prune a row a newer pull has just rewritten', async () => {
+      const c = byLabel('notebooks');
+      const id = uid('nb-overlap');
+      const a = arm(c, id, { hold: false });
+      const server = { id, name: `Name ${id}`, userId: 'user-1', createdAt: old, updatedAt: old };
+      let onServer = true;
+      let notebookGets = 0;
+      let release!: () => void;
+      const gate = new Promise<void>(r => { release = r; });
+      mockApi.get.mockImplementation((url: string) => {
+        if (url !== '/notebooks') return Promise.resolve({ data: [] });
+        // The first GET is the old snapshot, held; later ones see the server as it is now.
+        return ++notebookGets === 1 ? gate.then(() => ({ data: [] })) : Promise.resolve({ data: onServer ? [server] : [] });
+      });
+
+      const pullA = syncPull();
+      await vi.waitFor(() => expect(notebookGets).toBe(1));
+      expect(await syncPush()).toBe(true);
+      await syncPull(); // pull B: fresh snapshot with the row, rewrites it
+      expect(a.has()).toBe(true);
+      release();
+      await pullA;
+
+      expect(a.has()).toBe(true);
+
+      onServer = false; // deleted on the server: a pull that starts after the last write prunes it
+      await syncPull();
+      expect(a.has()).toBe(false);
+    });
+
+    // gap 3: the other writers of 'synced'
+    it('revertRejectedNoteMove leaves a stamp', async () => {
+      const c = byLabel('notes');
+      const id = uid('note-revert');
+      const a = arm(c, id, {
+        hold: false,
+        queued: { id: qid(), userId: 'user-1', createdAt: Date.now(), type: 'UPDATE', entity: 'NOTE', entityId: id, data: { notebookId: 'nb-deleted' } },
+        server: base => ({ ...base, [`/notes/${id}`]: { id, notebookId: 'nb-server' } }),
+      });
+      Object.assign(rowOf(a, c, id), { syncStatus: 'updated', notebookId: 'nb-deleted' });
+      mockApi.put.mockRejectedValue({ response: { status: 404, data: { message: 'errors.notebooks.notFound' } } });
+
+      await syncPush();
+
+      const row = rowOf(a, c, id);
+      expect(row).toMatchObject({ notebookId: 'nb-server', syncStatus: 'synced' });
+      expect(row.syncedAtMs).toEqual(expect.any(Number));
+    });
+
+    it('handleContentDeferred leaves a stamp', async () => {
+      const c = byLabel('notes');
+      const id = uid('note-deferred');
+      const a = arm(c, id, {
+        hold: false,
+        queued: { id: qid(), userId: 'user-1', createdAt: Date.now(), type: 'UPDATE', entity: 'NOTE', entityId: id, data: { content: '<p>device</p>' } },
+        server: base => ({ ...base, [`/notes/${id}`]: { id, content: '<p>server</p>' } }),
+      });
+      // updatedAt past the queue item: only handleContentDeferred (not the push settle check) marks the note synced.
+      Object.assign(rowOf(a, c, id), { syncStatus: 'updated', content: '<p>device</p>', updatedAt: new Date(Date.now() + 60_000).toISOString() });
+      mockApi.put.mockResolvedValue({ data: { contentDeferred: true } });
+
+      await syncPush();
+      await vi.waitFor(() => expect(rowOf(a, c, id).syncStatus).toBe('synced'));
+
+      expect(rowOf(a, c, id).content).toBe('<p>server</p>');
+      expect(rowOf(a, c, id).syncedAtMs).toEqual(expect.any(Number));
+    });
+
+    // gap 4: a clock stepped back leaves stamps in the future
+    it('a stamp in the future (clock stepped back) does not spare a missing row', async () => {
+      const c = byLabel('notebooks');
+      const id = uid('nb-future');
+      const a = arm(c, id, { hold: false });
+      Object.assign(rowOf(a, c, id), { syncStatus: 'synced', syncedAtMs: Date.now() + 3_600_000 });
+
+      await syncPull();
+
+      expect(a.has()).toBe(false);
+    });
+
+    it('a stamp equal to the pull start is spared', async () => {
+      const c = byLabel('notebooks');
+      const id = uid('nb-tie');
+      const a = arm(c, id, { hold: false });
+      const T = Date.now() + 1000;
+      Object.assign(rowOf(a, c, id), { syncStatus: 'synced', syncedAtMs: T });
+      const tick = vi.mocked(Date.now).getMockImplementation()!;
+      vi.mocked(Date.now).mockImplementation(() => T);
+      try {
+        await syncPull();
+      } finally {
+        vi.mocked(Date.now).mockImplementation(tick);
+      }
+
+      expect(a.has()).toBe(true);
+    });
+
+    it('an update of other fields of a synced row does not delay its prune', async () => {
+      const c = byLabel('notebooks');
+      const id = uid('nb-rename');
+      const a = arm(c, id, { hold: true });
+      Object.assign(rowOf(a, c, id), { syncStatus: 'synced', syncedAtMs: Date.now() });
+
+      const pull = syncPull();
+      await vi.waitFor(() => expect(mockApi.get).toHaveBeenCalledWith(a.heldUrl));
+      await mockDb.notebooks.update(id, { name: 'renamed' }); // no syncStatus in the change: keeps the old stamp
+      a.release();
+      await pull;
+
+      expect(a.has()).toBe(false);
+    });
+
+    it('rows a pull wrote itself do not make a later pull refetch the board details', async () => {
+      const c = byLabel('cards');
+      const id = uid('card-selfwrite');
+      const listed = (v: string) => [{ ...board(boardOf(id)), contentVersion: v, columnCount: 1 }];
+      const detail = (cards: Row[]) => ({ ...board(boardOf(id)), columns: [{ id: `${id}-col`, title: 'C', position: 0, isCompleted: false, cards }] });
+      const a = arm(c, id, { hold: false });
+      const url = a.heldUrl;
+      let version = 'v1';
+      let cards: Row[] = [{ id, title: 'K', columnId: `${id}-col`, position: 0, updatedAt: old, createdAt: old }];
+      mockApi.get.mockImplementation((u: string) => Promise.resolve({
+        data: u === '/kanban/boards' ? listed(version) : u === url ? detail(cards) : [],
+      }));
+      const gets = () => mockApi.get.mock.calls.filter(([u]) => u === url).length;
+      a.rows.kanbanCards.length = 0; // pull 1 writes the card itself
+
+      await syncPull();
+      expect(a.rows.kanbanCards.some(r => r.id === id)).toBe(true);
+      version = 'v2'; cards = []; // deleted on the server, board version moved
+      await syncPull(); // not spared: the card's stamp is older than this pull
+      expect(a.rows.kanbanCards.some(r => r.id === id)).toBe(false);
+      await syncPull(); // nothing was spared: unchanged version and age => no details GET
+
+      expect(gets()).toBe(2);
+    });
   });
 });

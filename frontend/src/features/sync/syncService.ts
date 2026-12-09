@@ -21,6 +21,13 @@ const boardDetailsPulled = new Map<string, { version: string; at: number }>();
 // full refresh bounds how long any of that can last.
 const BOARD_DETAILS_MAX_AGE_MS = 10 * 60 * 1000;
 
+// Rows written as 'synced' carry syncedAtMs (lib/syncStamp.ts). One stamped at or after the moment the pull asked for its snapshot
+// is missing from it only because the snapshot is older. A stamp in the future (clock stepped back) proves nothing.
+const stampedSince = (row: { syncedAtMs?: number }, since: number) => {
+  const stamp = row.syncedAtMs ?? 0;
+  return stamp >= since && stamp <= Date.now();
+};
+
 export const syncPull = async () => {
   // Task 6 fix round 1: board ids this pull actually deletes from Dexie (owned,
   // no longer on server; or shared, no longer accepted) — a board someone had
@@ -38,6 +45,8 @@ export const syncPull = async () => {
     // this pull started under. Matches syncPush's own entry guard.
     const currentUserId = useAuthStore.getState().user?.id;
     if (!currentUserId) return prunedBoardIds; // Cannot sync if not logged in
+    // A row pushed (by any tab) after this moment is missing from the snapshot only because the snapshot is older: no prune.
+    const startedAt = Date.now();
 
     try {
       // Pull Notebooks
@@ -65,7 +74,7 @@ export const syncPull = async () => {
         const allLocalSyncedNotebooks = await db.notebooks.where('syncStatus').equals('synced').toArray();
         const serverIds = new Set(serverNotebooks.map(n => n.id));
         const toDeleteIds = allLocalSyncedNotebooks
-          .filter(n => !serverIds.has(n.id) && !pendingDeleteIds.has(n.id))
+          .filter(n => !serverIds.has(n.id) && !pendingDeleteIds.has(n.id) && !stampedSince(n, startedAt))
           .map(n => n.id);
 
         // Only pick the adoptions here: db.notes stays out of this every-pull scope (it shifted page timings in E2E).
@@ -139,7 +148,7 @@ export const syncPull = async () => {
         const allLocalSyncedTags = await db.tags.where('syncStatus').equals('synced').toArray();
         const serverIds = new Set(serverTags.map(t => t.id));
         const toDeleteIds = allLocalSyncedTags
-          .filter(t => !serverIds.has(t.id) && !pendingDeleteIds.has(t.id))
+          .filter(t => !serverIds.has(t.id) && !pendingDeleteIds.has(t.id) && !stampedSince(t, startedAt))
           .map(t => t.id);
 
         await db.tags.bulkDelete(toDeleteIds);
@@ -201,7 +210,7 @@ export const syncPull = async () => {
         const serverIds = new Set(serverNotes.map(n => n.id));
         // Notes missing from server are considered deleted — remove from local DB
         const toDeleteIds = allLocalSyncedNotes
-          .filter(n => !serverIds.has(n.id) && !pendingDeleteIds.has(n.id))
+          .filter(n => !serverIds.has(n.id) && !pendingDeleteIds.has(n.id) && !stampedSince(n, startedAt))
           .map(n => n.id);
 
         if (toDeleteIds.length > 0) {
@@ -370,7 +379,7 @@ export const syncPull = async () => {
         const allLocalSynced = await db.taskLists.where('syncStatus').equals('synced')
           .filter(tl => tl.ownership !== 'shared').toArray();
         const toDeleteIds = allLocalSynced
-          .filter(tl => !serverIds.has(tl.id) && !pendingTaskListDeleteIds.has(tl.id))
+          .filter(tl => !serverIds.has(tl.id) && !pendingTaskListDeleteIds.has(tl.id) && !stampedSince(tl, startedAt))
           .map(tl => tl.id);
 
         if (toDeleteIds.length > 0) {
@@ -482,7 +491,7 @@ export const syncPull = async () => {
         const allLocalSyncedBoards = await db.kanbanBoards.where('syncStatus').equals('synced')
           .filter(b => b.ownership !== 'shared' && b.ownerId === currentUserId).toArray();
         const ownedToDeleteIds = allLocalSyncedBoards
-          .filter(b => !serverIds.has(b.id) && !pendingBoardDeleteIds.has(b.id))
+          .filter(b => !serverIds.has(b.id) && !pendingBoardDeleteIds.has(b.id) && !stampedSince(b, startedAt))
           .map(b => b.id);
 
         // Shared rows. Scoped to rows stamped for THIS viewer — a pre-upgrade row with no
@@ -528,8 +537,11 @@ export const syncPull = async () => {
           continue;
         }
         try {
+          // Taken before the GET: a column or card pushed after this moment is not in the response only because it is older.
+          const detailStartedAt = Date.now();
           const boardRes = await api.get<KanbanBoard>(`/kanban/boards/${board.id}`);
           const fullBoard = boardRes.data;
+          let spared = false;
 
           await db.transaction('rw', db.kanbanColumns, db.kanbanCards, db.syncQueue, async () => {
             // Zombie prevention for columns and cards
@@ -571,7 +583,11 @@ export const syncPull = async () => {
               .filter(c => c.syncStatus === 'synced').toArray();
             const serverColIds = new Set(fullBoard.columns.map(c => c.id));
             const colsToDelete = localSyncedCols
-              .filter(c => !serverColIds.has(c.id) && !pendingColDeleteIds.has(c.id))
+              .filter(c => {
+                if (serverColIds.has(c.id) || pendingColDeleteIds.has(c.id)) return false;
+                if (stampedSince(c, detailStartedAt)) { spared = true; return false; }
+                return true;
+              })
               .map(c => c.id);
             if (colsToDelete.length > 0) await db.kanbanColumns.bulkDelete(colsToDelete);
 
@@ -593,14 +609,19 @@ export const syncPull = async () => {
               .filter(c => c.syncStatus === 'synced').toArray();
             const serverCardIds = new Set(allServerCards.map(c => c.id));
             const cardsToDelete = localSyncedCards
-              .filter(c => !serverCardIds.has(c.id) && !pendingCardDeleteIds.has(c.id))
+              .filter(c => {
+                if (serverCardIds.has(c.id) || pendingCardDeleteIds.has(c.id)) return false;
+                if (stampedSince(c, detailStartedAt)) { spared = true; return false; }
+                return true;
+              })
               .map(c => c.id);
             if (cardsToDelete.length > 0) await db.kanbanCards.bulkDelete(cardsToDelete);
 
             if (allServerCards.length > 0) await db.kanbanCards.bulkPut(allServerCards);
           });
-          // Only after the write landed: a failed pull must be retried next time.
-          if (board.contentVersion) {
+          // Only after the write landed: a failed pull must be retried next time. A spared row means the details
+          // are not settled yet: contentVersion would hide it, so the next pull fetches them again.
+          if (board.contentVersion && !spared) {
             boardDetailsPulled.set(pulledKey, { version: board.contentVersion, at: Date.now() });
           }
         } catch (e) {

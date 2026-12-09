@@ -1,4 +1,5 @@
 import Dexie, { type Table } from 'dexie';
+import { syncStampMiddleware } from './syncStamp';
 
 export interface LocalNote {
   id: string;
@@ -45,6 +46,8 @@ export interface LocalNote {
   vaultBaseHash?: string;
   /** Vault v3: sha256 hex of the envelopes sent by this device and not yet confirmed by a 2xx, max 5 (reconcile uses them to recognise a lost response). Not indexed. */
   vaultSentHashes?: string[];
+  /** Ms epoch of the push that marked this row 'synced' (any tab): syncPull spares a row stamped after its snapshot was requested. Not indexed: no Dexie version bump. */
+  syncedAtMs?: number;
   syncStatus: 'synced' | 'created' | 'updated';
 }
 
@@ -54,6 +57,8 @@ export interface LocalNotebook {
   userId: string;
   createdAt: string;
   updatedAt: string;
+  /** See LocalNote.syncedAtMs. */
+  syncedAtMs?: number;
   syncStatus: 'synced' | 'created' | 'updated';
 }
 
@@ -62,6 +67,8 @@ export interface LocalTag {
   name: string;
   userId: string;
   isVault?: boolean;
+  /** See LocalNote.syncedAtMs. */
+  syncedAtMs?: number;
   syncStatus: 'synced' | 'created' | 'updated';
   _count?: {
     notes: number;
@@ -87,6 +94,8 @@ export interface LocalTaskList {
   }[];
   kanbanBoard?: { id: string; title: string } | null;
   items?: LocalTaskItem[];
+  /** See LocalNote.syncedAtMs. */
+  syncedAtMs?: number;
   syncStatus: 'synced' | 'created' | 'updated';
 }
 
@@ -126,6 +135,8 @@ export interface LocalKanbanBoard {
   viewerId?: string;
   createdAt: string;
   updatedAt: string;
+  /** See LocalNote.syncedAtMs. */
+  syncedAtMs?: number;
   syncStatus: 'synced' | 'created' | 'updated';
 }
 
@@ -135,6 +146,8 @@ export interface LocalKanbanColumn {
   position: number;
   boardId: string;
   isCompleted: boolean;
+  /** See LocalNote.syncedAtMs. */
+  syncedAtMs?: number;
   syncStatus: 'synced' | 'created' | 'updated';
 }
 
@@ -155,6 +168,8 @@ export interface LocalKanbanCard {
   commentCount: number;
   createdAt: string;
   updatedAt: string;
+  /** See LocalNote.syncedAtMs. */
+  syncedAtMs?: number;
   syncStatus: 'synced' | 'created' | 'updated';
 }
 
@@ -278,4 +293,6 @@ class AppDatabase extends Dexie {
 }
 
 export const db = new AppDatabase();
+// Stamps syncedAtMs on every row written as 'synced' (see syncStamp.ts), whichever code writes it.
+db.use(syncStampMiddleware);
 
