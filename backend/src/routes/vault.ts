@@ -121,7 +121,8 @@ export default async function vaultRoutes(fastify: FastifyInstance) {
     if (pepperStatus().status !== 'ok') throw new AppError(503, 'errors.vault.unavailable');
   });
 
-  fastify.get('/keyring', limit(60, '1 minute', true), async (request) => {
+  // shortcut: 240/min because the vault page fires 7-10 concurrent GET /keyring per load (8 call sites of getKeyring); go back to 60 once the client coalesces them
+  fastify.get('/keyring', limit(240, '1 minute', true), async (request) => {
     const keyring = await vaultService.getKeyring(request.user.id);
     return {
       ...keyring,

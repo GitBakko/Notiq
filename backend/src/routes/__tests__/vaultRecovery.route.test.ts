@@ -433,10 +433,10 @@ describe('H1: keyring e cancel limitati per utente+IP (un JWT rubato non azzera 
   const from = (method: 'GET' | 'DELETE', url: string, ip: string) =>
     rl.inject({ method, url: `/api/vault${url}`, headers: { authorization: `Bearer ${authToken}`, 'x-forwarded-for': ip } }).then((r) => r.statusCode);
 
-  it('GET /keyring: IP A esaurisce 60/min e prende 429, lo stesso utente da IP B riceve 200', async () => {
+  it('GET /keyring: IP A esaurisce 240/min e prende 429, lo stesso utente da IP B riceve 200', async () => {
     vs.getKeyring.mockResolvedValue({ status: 'READY' });
     rs.getOpenRecovery.mockResolvedValue(null);
-    for (let i = 0; i < 60; i++) expect(await from('GET', '/keyring', '203.0.113.1')).toBe(200);
+    for (let i = 0; i < 240; i++) expect(await from('GET', '/keyring', '203.0.113.1')).toBe(200);
     expect(await from('GET', '/keyring', '203.0.113.1')).toBe(429);
     expect(await from('GET', '/keyring', '203.0.113.2')).toBe(200);
   });
@@ -461,7 +461,7 @@ describe('H1: keyring e cancel limitati per utente+IP (un JWT rubato non azzera 
   it('GET /keyring: stesso utente e IP, sid diversi -> bucket separati', async () => {
     vs.getKeyring.mockResolvedValue({ status: 'READY' });
     rs.getOpenRecovery.mockResolvedValue(null);
-    for (let i = 0; i < 60; i++) expect(await withSid('GET', '/keyring', 'sid-a')).toBe(200);
+    for (let i = 0; i < 240; i++) expect(await withSid('GET', '/keyring', 'sid-a')).toBe(200);
     expect(await withSid('GET', '/keyring', 'sid-a')).toBe(429);
     expect(await withSid('GET', '/keyring', 'sid-b')).toBe(200);
   });

@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import { useVaultStore } from '../store/vaultStore';
 
-const REFRESH_MS = 30_000; // GET /keyring: limite 60/min per utente, una chiamata ogni 30 s per scheda sta largamente sotto
+const REFRESH_MS = 30_000; // GET /keyring: limite 240/min per utente, una chiamata ogni 30 s per scheda sta largamente sotto
 
 /**
  * J.6: con lo sblocco offline attivo, un contatto online allinea la cache del keyring (un cambio PIN fatto da un altro

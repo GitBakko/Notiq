@@ -401,6 +401,30 @@ describe('vault routes', () => {
     expect(codes.filter((c) => c === 429).length).toBeGreaterThanOrEqual(1);
   });
 
+  it('GET /keyring: 240 richieste in un minuto passano, la 241a risponde 429', async () => {
+    const rl = Fastify({ trustProxy: true });
+    rl.register(jwt, { secret: 'test-secret' });
+    rl.decorate('authenticate', async (request: any) => {
+      await request.jwtVerify();
+    });
+    await rl.register(rateLimit, { global: true, max: 1000, timeWindow: '1 minute', allowList: ['127.0.0.1'] });
+    rl.register(vaultRoutes, { prefix: '/api/vault' });
+    await rl.ready();
+    svc.getKeyring.mockResolvedValue({ status: 'NONE', epoch: 0, rev: 0, migrationState: 'NONE', legacyCount: 0 });
+    const codes: number[] = [];
+    for (let i = 0; i < 241; i++) {
+      const res = await rl.inject({
+        method: 'GET',
+        url: '/api/vault/keyring',
+        headers: { authorization: `Bearer ${authToken}`, 'x-forwarded-for': '127.0.0.1' },
+      });
+      codes.push(res.statusCode);
+    }
+    await rl.close();
+    expect(codes.slice(0, 240).every((c) => c === 200)).toBe(true);
+    expect(codes[240]).toBe(429);
+  }, 30_000);
+
   describe('rate-limit instance (body malformati, 401)', () => {
     let rl: FastifyInstance;
     beforeEach(async () => {

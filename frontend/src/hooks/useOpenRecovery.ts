@@ -3,7 +3,7 @@ import { getKeyring, type OpenRecovery } from '../lib/vaultApi';
 import type { KeyringDto } from '../lib/vaultSession';
 import { useAuthStore } from '../store/authStore';
 
-const REFRESH_MS = 15 * 60_000; // GET /keyring: limite 60/min per utente, 15 min + focus sta largamente sotto
+const REFRESH_MS = 15 * 60_000; // GET /keyring: limite 240/min per utente, 15 min + focus sta largamente sotto
 
 /**
  * Recupero vault aperto sull'account (GET /api/vault/keyring -> openRecovery) e data del reset in attesa (resetScheduledAt, P3). Rilegge al mount, al focus, quando la
