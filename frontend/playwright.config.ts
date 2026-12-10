@@ -5,6 +5,8 @@ const PORT = process.env.E2E_PORT ?? '5173';
 
 export default defineConfig({
   testDir: './e2e',
+  // Serve la build di produzione con il SW attivo: si lancia solo con `npm run test:e2e:sw`.
+  testIgnore: ['**/sw-api-cache.spec.ts'],
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
